@@ -146,43 +146,59 @@ def check_published_version(
     source_used: str = ""
     errors_seen: List[str] = []
 
-    # 1. Tenta ler `version.json` diretamente da branch principal (main / master) via raw.githubusercontent.com
+    def _keep_newer(version: Any, date: Any, changelog: Any, source: str, zip_url: Optional[str] = None) -> None:
+        nonlocal remote_version, remote_date, remote_changelog, source_used, download_url
+        if not version:
+            return
+        ver = format_semver(str(version))
+        if remote_version is not None and compare_versions(remote_version, ver) <= 0:
+            return
+        remote_version = ver
+        remote_date = str(date or "")
+        if isinstance(changelog, list):
+            remote_changelog = [str(x) for x in changelog]
+        source_used = source
+        if zip_url:
+            download_url = zip_url
+
+    # 1. API do GitHub: reflete o commit na hora. O raw.githubusercontent.com fica até 5 minutos no cache antigo.
+    contents_url = f"https://api.github.com/repos/{repo}/contents/version.json?ref={branch}"
+    try:
+        c_data = _http_get_json(contents_url, timeout=timeout)
+        if isinstance(c_data, dict) and c_data.get("content"):
+            decoded = base64.b64decode(c_data["content"]).decode("utf-8", errors="replace")
+            parsed = json.loads(decoded)
+            if isinstance(parsed, dict):
+                _keep_newer(
+                    parsed.get("version"),
+                    parsed.get("releaseDate"),
+                    parsed.get("changelog"),
+                    f"GitHub API ({repo}/contents/version.json)",
+                )
+    except urllib.error.HTTPError as he:
+        errors_seen.append(f"contents_api: HTTP {he.code}")
+    except Exception as exc:
+        errors_seen.append(f"contents_api: {exc}")
+
+    # 2. raw.githubusercontent.com, caso a API falhe ou esteja limitada
     ts_buster = int(datetime.now().timestamp())
     for br in (branch, "main", "master"):
         raw_url = f"https://raw.githubusercontent.com/{repo}/{br}/version.json?t={ts_buster}"
         try:
             data = _http_get_json(raw_url, timeout=timeout)
             if isinstance(data, dict) and data.get("version"):
-                remote_version = format_semver(str(data["version"]))
-                remote_date = str(data.get("releaseDate") or "")
-                if isinstance(data.get("changelog"), list):
-                    remote_changelog = [str(x) for x in data["changelog"]]
-                download_url = f"https://github.com/{repo}/archive/refs/heads/{br}.zip"
-                source_used = f"GitHub ({repo}@{br}/version.json)"
+                _keep_newer(
+                    data.get("version"),
+                    data.get("releaseDate"),
+                    data.get("changelog"),
+                    f"GitHub ({repo}@{br}/version.json)",
+                    f"https://github.com/{repo}/archive/refs/heads/{br}.zip",
+                )
                 break
         except urllib.error.HTTPError as he:
             errors_seen.append(f"raw/{br}: HTTP {he.code}")
         except Exception as exc:
             errors_seen.append(f"raw/{br}: {exc}")
-
-    # 2. Tenta consultar GitHub Contents API caso o raw tenha falhado por cache/CDN
-    if not remote_version:
-        contents_url = f"https://api.github.com/repos/{repo}/contents/version.json"
-        try:
-            c_data = _http_get_json(contents_url, timeout=timeout)
-            if isinstance(c_data, dict) and c_data.get("content"):
-                decoded = base64.b64decode(c_data["content"]).decode("utf-8", errors="replace")
-                parsed = json.loads(decoded)
-                if isinstance(parsed, dict) and parsed.get("version"):
-                    remote_version = format_semver(str(parsed["version"]))
-                    remote_date = str(parsed.get("releaseDate") or "")
-                    if isinstance(parsed.get("changelog"), list):
-                        remote_changelog = [str(x) for x in parsed["changelog"]]
-                    source_used = f"GitHub API ({repo}/contents/version.json)"
-        except urllib.error.HTTPError as he:
-            errors_seen.append(f"contents_api: HTTP {he.code}")
-        except Exception as exc:
-            errors_seen.append(f"contents_api: {exc}")
 
     checked_at = datetime.now().isoformat(timespec="seconds")
 
