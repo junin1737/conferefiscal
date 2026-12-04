@@ -1373,30 +1373,40 @@ class ConfereFiscalDesktopApp:
         self.applied_dt_inicio_iso = dt_ini
         self.applied_dt_fim_iso = dt_fim
 
-        # Garante que os valores da base Firebird (.FDB) estejam carregados e sincronizados ao aplicar a data
+        # Recarrega o período no Firebird. O leitor antigo ignorava as tabelas desta base e gravava zero.
         fdb_path = self.var_db_path.get().strip()
         if fdb_path and os.path.exists(fdb_path):
             ods = inspect_fdb_ods_header(fdb_path)
             if ods and ods.get("validHeader") and not ods.get("isDemoFile"):
-                ov = self.db.get_database_overview()
-                nfv_count = int((ov.get("clippTables") or {}).get("tb_nfvenda") or 0)
-                active_db = str((ov.get("activeConnection") or {}).get("database") or "")
-                with self.db._get_sqlite_conn() as conn:
-                    cur = conn.cursor()
-                    cur.execute("SELECT COALESCE(SUM(TOT_NF), 0) FROM TB_NFVENDA_TOT")
-                    tot_sum = float(cur.fetchone()[0] or 0.0)
-                if nfv_count <= 15 or tot_sum <= 0.0 or os.path.normcase(active_db) != os.path.normcase(fdb_path):
+                self.lbl_sidebar_db_status.config(text="Lendo o banco de dados...", fg="#38bdf8")
+                self.root.update_idletasks()
+                res = self.db.sync_clipp_fdb_to_local(
+                    fdb_path,
+                    dt_inicio=dt_ini,
+                    dt_fim=dt_fim,
+                    **self._db_conn_args(),
+                )
+                if not res.get("ok"):
                     self.lbl_sidebar_db_status.config(
-                        text="Lendo o banco de dados...",
-                        fg="#38bdf8",
+                        text="Não foi possível ler as vendas deste banco.",
+                        fg="#f87171",
                     )
-                    self.root.update_idletasks()
-                    res = self.db.sync_clipp_fdb_to_local(fdb_path)
-                    if res.get("ok"):
-                        self.lbl_sidebar_db_status.config(
-                            text=f"✓ Banco lido: {res['totalSalesSynced']} notas.",
-                            fg="#34d399",
-                        )
+                    messagebox.showerror("Não foi possível ler o banco", res.get("error") or "Falha desconhecida")
+                    return
+                span = res.get("salesSpan") or {}
+                if int(res.get("totalSalesSynced") or 0) == 0 and span.get("minDate") and span.get("maxDate"):
+                    self.lbl_sidebar_db_status.config(
+                        text=(
+                            f"Nenhuma nota neste período. O banco vai de "
+                            f"{_fmt_date_br(span['minDate'])} até {_fmt_date_br(span['maxDate'])}."
+                        ),
+                        fg="#fbbf24",
+                    )
+                else:
+                    self.lbl_sidebar_db_status.config(
+                        text=f"✓ Banco lido: {res['totalSalesSynced']} notas ({_fmt_brl(res.get('totalValue'))}).",
+                        fg="#34d399",
+                    )
 
         self._update_step2_and_step3_lock_ui()
         self.refresh_all_views()
@@ -1426,6 +1436,18 @@ class ConfereFiscalDesktopApp:
             self.var_db_path.set(path)
             self.connect_and_sync_clipp_database()
 
+    def _db_conn_args(self) -> Dict[str, Any]:
+        try:
+            port = int(str(self.var_db_port.get()).strip() or "3050")
+        except ValueError:
+            port = 3050
+        return {
+            "host": self.var_db_host.get().strip() or "127.0.0.1",
+            "port": port,
+            "user": self.var_db_user.get().strip() or "SYSDBA",
+            "password": self.var_db_pass.get(),
+        }
+
     def connect_and_sync_clipp_database(self) -> None:
         fdb_path = self.var_db_path.get().strip()
         if not fdb_path or not os.path.exists(fdb_path):
@@ -1433,30 +1455,52 @@ class ConfereFiscalDesktopApp:
             return
         self.lbl_sidebar_db_status.config(text="Lendo o banco de dados...", fg="#38bdf8")
         self.root.update_idletasks()
-        res = self.db.sync_clipp_fdb_to_local(fdb_path)
-        if not res.get("ok"):
-            ods = inspect_fdb_ods_header(fdb_path)
-            if ods and ods.get("validHeader"):
-                self.lbl_sidebar_db_status.config(
-                    text=f"✓ Banco conectado ({ods['detectedVersion']}).",
-                    fg="#34d399",
-                )
-                self.refresh_all_views()
+        args = self._db_conn_args()
+        if self.period_filter_applied and self.applied_dt_inicio_iso and self.applied_dt_fim_iso:
+            res = self.db.sync_clipp_fdb_to_local(
+                fdb_path,
+                dt_inicio=self.applied_dt_inicio_iso,
+                dt_fim=self.applied_dt_fim_iso,
+                **args,
+            )
+            if not res.get("ok"):
+                self.lbl_sidebar_db_status.config(text="Não foi possível ler as vendas deste banco.", fg="#f87171")
+                messagebox.showerror("Não foi possível ler o banco", res.get("error") or "Falha desconhecida")
                 return
-            messagebox.showerror("Não foi possível ler o banco", res.get("error", "Falha desconhecida"))
+            self.lbl_sidebar_db_status.config(
+                text=f"✓ Banco lido: {res['totalSalesSynced']} notas ({_fmt_brl(res.get('totalValue'))}).",
+                fg="#34d399",
+            )
+            self.refresh_all_views()
+            messagebox.showinfo(
+                "Banco lido",
+                f"Banco de dados lido com sucesso.\n\n• Arquivo: {fdb_path}\n"
+                f"• Notas no período: {res['totalSalesSynced']}\n"
+                f"• Valor autorizado: {_fmt_brl(res.get('totalValue'))}",
+            )
             return
 
+        probe = self.db.probe_clipp_fdb_sales(fdb_path, **args)
+        if not probe.get("ok"):
+            self.lbl_sidebar_db_status.config(text="Não foi possível ler as vendas deste banco.", fg="#f87171")
+            messagebox.showerror("Não foi possível ler o banco", probe.get("error") or "Falha desconhecida")
+            return
+        periodo = ""
+        if probe.get("minDate") and probe.get("maxDate"):
+            periodo = f"\n• Período no banco: {_fmt_date_br(probe['minDate'])} até {_fmt_date_br(probe['maxDate'])}"
         self.lbl_sidebar_db_status.config(
             text=(
-                f"✓ Banco lido: {res['totalSalesSynced']} notas."
+                f"✓ Banco lido: {probe['salesCount']} notas ({_fmt_brl(probe.get('totalValue'))}). "
+                "Informe o período para carregar os valores."
             ),
             fg="#34d399",
         )
-        self.refresh_all_views()
         messagebox.showinfo(
             "Banco lido",
-            f"Banco de dados lido com sucesso.\n\n• Arquivo: {fdb_path}\n• Notas encontradas: {res['totalSalesSynced']}"
-            + ("" if self.period_filter_applied else "\n\nAgora informe o período (passo 2) ou importe o relatório/XMLs."),
+            f"Banco de dados lido com sucesso.\n\n• Arquivo: {fdb_path}\n"
+            f"• Notas encontradas: {probe['salesCount']}\n"
+            f"• Valor das notas: {_fmt_brl(probe.get('totalValue'))}"
+            f"{periodo}\n\nAgora informe o período (passo 2) ou importe o relatório/XMLs.",
         )
 
     def _finalize_xml_import(self, new_entries: List[Dict[str, Any]], new_errors: List[Dict[str, str]], source_label: str) -> None:

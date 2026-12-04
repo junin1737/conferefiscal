@@ -7,6 +7,8 @@ import sqlite3
 import hashlib
 import base64
 import hmac
+import subprocess
+import tempfile
 from datetime import datetime, date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -335,11 +337,420 @@ def detect_local_firebird_installations() -> List[Dict[str, str]]:
     return found
 
 
+def _pick_isql_executable(version_family: str) -> Optional[Path]:
+    """Escolhe o isql da mesma família ODS (2.5 para Clipp Firebird 2.5, 5.0 para ODS 13)."""
+    preferred = "5.0" if version_family == "5.0" else "2.5"
+    installs = detect_local_firebird_installations()
+    ranked = sorted(installs, key=lambda it: 0 if it.get("version") == preferred else 1)
+    for it in ranked:
+        candidate = Path(str(it.get("isqlPath") or ""))
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _parse_decimal(raw: Any) -> float:
+    text = str(raw or "").strip().replace(" ", "")
+    if not text:
+        return 0.0
+    if "," in text and "." in text:
+        text = text.replace(".", "").replace(",", ".")
+    elif "," in text:
+        text = text.replace(",", ".")
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+def _run_isql(isql: Path, dsn: str, user: str, password: str, script: str, timeout: int = 240) -> str:
+    """Executa um script no isql e devolve a saída. A senha não entra no arquivo SQL."""
+    tmp = Path(tempfile.mkdtemp(prefix="confere_isql_"))
+    sql_path = tmp / "consulta.sql"
+    out_path = tmp / "saida.txt"
+    sql_path.write_text(script, encoding="ascii", errors="strict")
+    cmd = [
+        str(isql),
+        "-b",
+        "-user",
+        user or "SYSDBA",
+        "-password",
+        "" if password is None else str(password),
+        "-ch",
+        "WIN1252",
+        dsn,
+        "-i",
+        str(sql_path),
+        "-o",
+        str(out_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
+        raw = out_path.read_bytes() if out_path.exists() else b""
+        text = raw.decode("cp1252", errors="replace")
+        err = (proc.stderr or b"").decode("cp1252", errors="replace")
+        failed = proc.returncode != 0 or "Statement failed" in text or "SQL error code" in text or "SQLSTATE" in text
+        if failed:
+            blob = (text + "\n" + err).strip()
+            detail = ""
+            for line in blob.splitlines():
+                clean = line.strip()
+                if not clean or clean.startswith("SQL>") or clean.startswith("Use CONNECT"):
+                    continue
+                if clean.startswith("Database:"):
+                    continue
+                detail = clean
+            raise RuntimeError(detail or "Falha ao consultar o Firebird.")
+        return text
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError("A consulta ao Firebird demorou demais e foi interrompida.") from exc
+    finally:
+        for leftover in (sql_path, out_path):
+            try:
+                leftover.unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
+            tmp.rmdir()
+        except OSError:
+            pass
+
+
+def _parse_marked_isql(text: str) -> Dict[str, List[List[str]]]:
+    sections: Dict[str, List[List[str]]] = {}
+    current = ""
+    sep = "\x1f"
+    for raw in text.splitlines():
+        line = raw.strip("\r\n ")
+        if not line:
+            continue
+        if line.startswith("##") and line.endswith("##") and sep not in line and "|" not in line:
+            current = line
+            sections.setdefault(current, [])
+            continue
+        if current and sep in line:
+            sections[current].append([part.strip() for part in line.split(sep)])
+    return sections
+
+
+def _validated_iso_date(raw: Optional[str]) -> Optional[str]:
+    iso = normalize_iso_date(raw)
+    if iso and re.fullmatch(r"\d{4}-\d{2}-\d{2}", iso):
+        return iso
+    return None
+
+
+def _extract_clipp_via_isql(
+    fdb_path: Path,
+    ods: Dict[str, Any],
+    dt_inicio: Optional[str],
+    dt_fim: Optional[str],
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    max_items_per_sale: int,
+) -> Optional[Dict[str, Any]]:
+    """
+    Lê TB_NFVENDA / TB_NFE / TB_NFVENDA_TOT / TB_NFV_ITEM pelo isql.
+    Os números internos das tabelas mudam de um CLIPP.FDB para outro; o SQL usa o nome.
+    """
+    isql = _pick_isql_executable(str(ods.get("versionFamily") or ""))
+    if isql is None:
+        return None
+
+    ini = _validated_iso_date(dt_inicio)
+    fim = _validated_iso_date(dt_fim)
+    if ini and fim and ini > fim:
+        ini, fim = fim, ini
+
+    where = "V.NF_MODELO IN ('55', '65')"
+    if ini or fim:
+        start = date.fromisoformat(ini) - timedelta(days=3) if ini else None
+        end = date.fromisoformat(fim) + timedelta(days=3) if fim else None
+        if start and end:
+            where += f" AND V.DT_EMISSAO BETWEEN '{start.isoformat()}' AND '{end.isoformat()}'"
+        elif start:
+            where += f" AND V.DT_EMISSAO >= '{start.isoformat()}'"
+        elif end:
+            where += f" AND V.DT_EMISSAO <= '{end.isoformat()}'"
+
+    sep = " || ASCII_CHAR(31) || "
+    status_des = (
+        "SUBSTRING(REPLACE(REPLACE(COALESCE(N.STATUS_DES, ''), ASCII_CHAR(13), ' '), ASCII_CHAR(10), ' ') FROM 1 FOR 180)"
+    )
+    canc_des = (
+        "SUBSTRING(REPLACE(REPLACE(COALESCE(C.STATUS_DES, ''), ASCII_CHAR(13), ' '), ASCII_CHAR(10), ' ') FROM 1 FOR 180)"
+    )
+    script = f"""
+SET HEADING OFF;
+SELECT '##SALES##' FROM RDB$DATABASE;
+SELECT
+  CAST(V.ID_NFVENDA AS VARCHAR(12)){sep}
+  CAST(V.NF_NUMERO AS VARCHAR(12)){sep}
+  TRIM(COALESCE(V.NF_SERIE, '1')){sep}
+  TRIM(COALESCE(V.NF_MODELO, '')){sep}
+  CAST(V.DT_EMISSAO AS VARCHAR(10)){sep}
+  TRIM(COALESCE(V.STATUS, '')){sep}
+  CAST(COALESCE(T.TOT_NF, 0) AS VARCHAR(20)){sep}
+  CAST(COALESCE(T.TOT_PRODUTO, 0) AS VARCHAR(20)){sep}
+  CAST(COALESCE(T.TOT_DESCONTO, 0) AS VARCHAR(20)){sep}
+  CAST(COALESCE(T.TOT_BC_ICMS, 0) AS VARCHAR(20)){sep}
+  CAST(COALESCE(T.TOT_ICMS, 0) AS VARCHAR(20)){sep}
+  TRIM(COALESCE(N.ID_NFE, '')){sep}
+  TRIM(COALESCE(N.DATA_HORA, '')){sep}
+  TRIM(COALESCE(N.PROTOCOLO, '')){sep}
+  TRIM(COALESCE(N.STATUS, '')){sep}
+  {status_des}{sep}
+  TRIM(COALESCE(C.STATUS, '')){sep}
+  TRIM(COALESCE(C.PROTOCOLO, '')){sep}
+  {canc_des}{sep}
+  CAST(COALESCE(N.ID_REGISTRO, 0) AS VARCHAR(12))
+FROM TB_NFVENDA V
+LEFT JOIN TB_NFVENDA_TOT T ON T.ID_NFVENDA = V.ID_NFVENDA
+LEFT JOIN TB_NFE N ON N.ID_NFVENDA = V.ID_NFVENDA
+  AND N.ID_REGISTRO = (SELECT MAX(N2.ID_REGISTRO) FROM TB_NFE N2 WHERE N2.ID_NFVENDA = V.ID_NFVENDA)
+LEFT JOIN TB_NFE_CANC C ON C.ID_REGISTRO = N.ID_REGISTRO
+WHERE {where};
+
+SELECT '##ITEMS##' FROM RDB$DATABASE;
+SELECT
+  CAST(I.ID_NFVITEM AS VARCHAR(12)){sep}
+  CAST(I.ID_NFVENDA AS VARCHAR(12)){sep}
+  CAST(COALESCE(I.ID_IDENTIFICADOR, 0) AS VARCHAR(12)){sep}
+  CAST(COALESCE(I.NUM_ITEM, 0) AS VARCHAR(6)){sep}
+  TRIM(COALESCE(I.CFOP, '')){sep}
+  TRIM(COALESCE(I.CSOSN, '')){sep}
+  TRIM(COALESCE(I.UNI_MEDIDA, 'UN')){sep}
+  CAST(COALESCE(I.QTD_ITEM, 0) AS VARCHAR(20)){sep}
+  CAST(COALESCE(I.VLR_UNIT, 0) AS VARCHAR(20)){sep}
+  CAST(COALESCE(I.VLR_DESC, 0) AS VARCHAR(20)){sep}
+  CAST(COALESCE(I.VLR_TOTAL, 0) AS VARCHAR(20)){sep}
+  TRIM(COALESCE(P.COD_NCM, ''))
+FROM TB_NFV_ITEM I
+JOIN TB_NFVENDA V ON V.ID_NFVENDA = I.ID_NFVENDA
+LEFT JOIN TB_EST_PRODUTO P ON P.ID_IDENTIFICADOR = I.ID_IDENTIFICADOR
+WHERE {where};
+
+SELECT '##SPAN##' FROM RDB$DATABASE;
+SELECT
+  CAST(MIN(DT_EMISSAO) AS VARCHAR(10)){sep}
+  CAST(MAX(DT_EMISSAO) AS VARCHAR(10)){sep}
+  CAST(COUNT(*) AS VARCHAR(12))
+FROM TB_NFVENDA
+WHERE NF_MODELO IN ('55', '65');
+"""
+    try:
+        port_num = int(port or 3050)
+    except (TypeError, ValueError):
+        port_num = 3050
+    host_name = (host or "127.0.0.1").strip() or "127.0.0.1"
+    dsn = f"{host_name}/{port_num}:{fdb_path}"
+    try:
+        text = _run_isql(isql, dsn, user, password, script, timeout=240 if (ini or fim) else 900)
+    except Exception as exc:
+        return {
+            "isClippFdb": False,
+            "sales": [],
+            "items": [],
+            "odsInfo": ods,
+            "readMode": "firebird",
+            "error": str(exc),
+        }
+
+    sections = _parse_marked_isql(text)
+    raw_sales = sections.get("##SALES##", [])
+    best_by_id: Dict[int, List[str]] = {}
+    for cols in raw_sales:
+        if len(cols) < 16:
+            continue
+        try:
+            id_nfv = int(float(cols[0]))
+        except ValueError:
+            continue
+        if id_nfv <= 0:
+            continue
+        prev = best_by_id.get(id_nfv)
+        if prev is None or _sale_rank(cols) >= _sale_rank(prev):
+            best_by_id[id_nfv] = cols
+
+    sales_out: List[Dict[str, Any]] = []
+    valid_sale_ids = set()
+    tot_by_sale: Dict[int, Dict[str, float]] = {}
+    for id_nfv, cols in best_by_id.items():
+        modelo = cols[3].strip()
+        if modelo not in ("55", "65"):
+            continue
+        dt_emi = _validated_iso_date(cols[4]) or ""
+        chave = re.sub(r"\D", "", cols[11])
+        data_hora = cols[12]
+        protocolo = cols[13]
+        cstat = cols[14].strip()
+        st_des = cols[15].strip()
+        canc_status = cols[16].strip() if len(cols) > 16 else ""
+        canc_prot = cols[17].strip() if len(cols) > 17 else ""
+        canc_des = cols[18].strip() if len(cols) > 18 else ""
+        status_venda = cols[5].strip().upper()[:1]
+        auth_date, auth_dt = _normalize_sefaz_datetime(data_hora, dt_emi)
+
+        if ini and dt_emi and auth_date:
+            if dt_emi < ini and auth_date < ini:
+                continue
+        if fim and dt_emi and auth_date:
+            if dt_emi > fim and auth_date > fim:
+                continue
+
+        if canc_status in ("101", "135", "151"):
+            cstat = "101"
+            st_des = canc_des or st_des or "Cancelamento de NF-e homologado"
+            protocolo = canc_prot or protocolo
+        elif status_venda == "C" and cstat not in ("101", "102"):
+            cstat = "101"
+            st_des = st_des or "Cancelada no ERP Clipp"
+        elif not cstat:
+            cstat = "100" if chave else "SEM_RETORNO"
+            st_des = st_des or ("Autorizado (Contingência/Local)" if cstat == "100" else "Sem protocolo SEFAZ")
+
+        if cstat == "150":
+            cstat_norm = "100"
+        elif cstat in ("101", "135", "151"):
+            cstat_norm = "101"
+        elif cstat == "102":
+            cstat_norm = "102"
+        else:
+            cstat_norm = cstat
+
+        tot_nf = round(_parse_decimal(cols[6]), 2)
+        tot_prod = round(_parse_decimal(cols[7]), 2) or tot_nf
+        tot_desc = round(_parse_decimal(cols[8]), 2)
+        tot_bc = round(_parse_decimal(cols[9]), 2)
+        tot_icms = round(_parse_decimal(cols[10]), 2)
+        serie = cols[2].strip() or "1"
+        try:
+            nf_num = int(float(cols[1]))
+        except ValueError:
+            nf_num = 0
+
+        tot_by_sale[id_nfv] = {"tot_nf": tot_nf, "tot_bc_icms": tot_bc, "tot_icms": tot_icms}
+        sales_out.append(
+            {
+                "id_nfvenda": id_nfv,
+                "nf_numero": nf_num,
+                "nf_serie": serie,
+                "nf_modelo": modelo,
+                "dt_emissao": dt_emi,
+                "data_hora_sefaz": auth_dt,
+                "dt_autorizacao": auth_date,
+                "id_nfe": chave,
+                "protocolo": protocolo,
+                "status": cstat_norm,
+                "status_raw": cstat,
+                "status_des": st_des or ("Autorizado o uso da NF-e" if cstat_norm == "100" else f"Status SEFAZ {cstat_norm}"),
+                "tot_produto": tot_prod,
+                "tot_desconto": tot_desc,
+                "tot_bc_icms": tot_bc,
+                "tot_icms": tot_icms,
+                "tot_nf": tot_nf,
+                "is_d_plus_1": bool(dt_emi and auth_date and dt_emi != auth_date),
+            }
+        )
+        valid_sale_ids.add(id_nfv)
+
+    items_out: List[Dict[str, Any]] = []
+    per_sale_counter: Dict[int, int] = {}
+    seen_items = set()
+    for cols in sections.get("##ITEMS##", []):
+        if len(cols) < 11:
+            continue
+        try:
+            id_nfvitem = int(float(cols[0]))
+            id_nfv = int(float(cols[1]))
+            id_ident = int(float(cols[2] or 0))
+            num_item = int(float(cols[3] or 0))
+        except ValueError:
+            continue
+        if id_nfv not in valid_sale_ids or id_nfvitem in seen_items:
+            continue
+        cfop = re.sub(r"\D", "", cols[4])
+        if not cfop:
+            continue
+        seen_items.add(id_nfvitem)
+        cnt = per_sale_counter.get(id_nfv, 0) + 1
+        if cnt > max_items_per_sale:
+            continue
+        per_sale_counter[id_nfv] = cnt
+        qtd = round(max(0.0, _parse_decimal(cols[7])), 4)
+        vlr_desc = round(max(0.0, _parse_decimal(cols[9])), 2)
+        vlr_total = round(max(0.0, _parse_decimal(cols[10])), 2)
+        vlr_unit = round(_parse_decimal(cols[8]), 4)
+        if vlr_unit <= 0 and qtd > 0:
+            vlr_unit = round(vlr_total / qtd, 4)
+        ncm = re.sub(r"\D", "", cols[11]) if len(cols) > 11 else ""
+        ncm = ncm or "00000000"
+        vlr_contabil = round(max(0.0, vlr_total - vlr_desc), 2)
+        sale_tot = tot_by_sale.get(id_nfv, {})
+        sale_nf = float(sale_tot.get("tot_nf") or 0.0)
+        ratio = (vlr_contabil / sale_nf) if sale_nf > 0 else 0.0
+        items_out.append(
+            {
+                "id_nfvitem": id_nfvitem,
+                "id_nfvenda": id_nfv,
+                "num_item": num_item if num_item > 0 else cnt,
+                "id_identificador": id_ident,
+                "cod_produto": f"PROD-{id_ident}",
+                "desc_produto": f"MERCADORIA FISCAL ID {id_ident} (NCM {ncm})",
+                "cod_ncm": ncm,
+                "cfop": cfop,
+                "csosn": cols[5].strip(),
+                "uni_medida": cols[6].strip() or "UN",
+                "qtd_item": qtd,
+                "vlr_unit": vlr_unit,
+                "vlr_desc": vlr_desc,
+                "vlr_total": vlr_total,
+                "vlr_bc_icms": round(float(sale_tot.get("tot_bc_icms") or 0.0) * ratio, 2),
+                "vlr_icms": round(float(sale_tot.get("tot_icms") or 0.0) * ratio, 2),
+                "vlr_contabil": vlr_contabil,
+            }
+        )
+
+    span_cols = (sections.get("##SPAN##") or [[]])[0]
+    sales_span = {
+        "minDate": _validated_iso_date(span_cols[0]) if len(span_cols) > 0 else None,
+        "maxDate": _validated_iso_date(span_cols[1]) if len(span_cols) > 1 else None,
+        "count": int(float(span_cols[2])) if len(span_cols) > 2 and span_cols[2] else 0,
+    }
+    return {
+        "isClippFdb": True,
+        "odsInfo": ods,
+        "sales": sales_out,
+        "items": items_out,
+        "readMode": "firebird",
+        "salesSpan": sales_span,
+    }
+
+
+def _sale_rank(cols: List[str]) -> Tuple[int, int]:
+    cstat = cols[14].strip() if len(cols) > 14 else ""
+    canc = cols[16].strip() if len(cols) > 16 else ""
+    effective = canc if canc in ("101", "135", "151") else cstat
+    priority = 2 if effective in ("100", "150") else (1 if effective else 0)
+    reg_txt = cols[19] if len(cols) > 19 else "0"
+    try:
+        reg = int(float(reg_txt or 0))
+    except ValueError:
+        reg = 0
+    return priority, reg
+
+
 def extract_clipp_fdb_sales(
     fdb_path_str: str,
     dt_inicio: Optional[str] = None,
     dt_fim: Optional[str] = None,
     max_items_per_sale: int = 500,
+    host: str = "127.0.0.1",
+    port: int = 3050,
+    user: str = "SYSDBA",
+    password: str = "masterkey",
 ) -> Dict[str, Any]:
     """
     Leitor binário nativo de alta performance para bases Clipp Firebird (.FDB ODS 11.2 / 11.3).
@@ -355,6 +766,34 @@ def extract_clipp_fdb_sales(
     ods = inspect_fdb_ods_header(str(fdb_path))
     if not ods or not ods.get("validHeader") or ods.get("isDemoFile"):
         return {"isClippFdb": False, "sales": [], "items": []}
+
+    via_sql = _extract_clipp_via_isql(
+        fdb_path,
+        ods,
+        dt_inicio,
+        dt_fim,
+        host,
+        port,
+        user,
+        password,
+        max_items_per_sale,
+    )
+    # Arquivo grande: os números de tabela do leitor binário não servem nesta base.
+    # Se o Firebird respondeu, usa essa leitura. Se falhou, devolve o erro em vez de "zero vendas".
+    if via_sql is not None and (via_sql.get("isClippFdb") or fdb_path.stat().st_size > 32 * 1024 * 1024):
+        return via_sql
+
+    if fdb_path.stat().st_size > 32 * 1024 * 1024:
+        return {
+            "isClippFdb": False,
+            "sales": [],
+            "items": [],
+            "odsInfo": ods,
+            "error": (
+                "Não consegui consultar o Firebird deste banco. "
+                "Verifique se o serviço Firebird está em execução e se o usuário e a senha estão corretos."
+            ),
+        }
 
     page_size = int(ods.get("pageSize") or 4096)
     fb_epoch = date(1858, 11, 17)
@@ -1061,6 +1500,74 @@ class LocalDatabaseManager:
         log_event("info", "LocalDatabaseManager", f"Base local populada com {len(sample_rows)} documentos iniciais.")
         return len(sample_rows)
 
+    def probe_clipp_fdb_sales(
+        self,
+        fdb_path: str,
+        host: str = "127.0.0.1",
+        port: int = 3050,
+        user: str = "SYSDBA",
+        password: str = "masterkey",
+    ) -> Dict[str, Any]:
+        """Conta as notas do arquivo sem copiar tudo para a base local."""
+        ods = inspect_fdb_ods_header(fdb_path)
+        if not ods or not ods.get("validHeader"):
+            return {"ok": False, "error": "O arquivo não é um banco Firebird válido."}
+        isql = _pick_isql_executable(str(ods.get("versionFamily") or ""))
+        if isql is None:
+            return {"ok": False, "error": "Não encontrei o isql do Firebird nesta máquina."}
+        clean_path = re.sub(
+            r"^(?:localhost|127\.0\.0\.1)(?:/\d+)?:",
+            "",
+            str(fdb_path or "").strip(),
+            flags=re.IGNORECASE,
+        )
+        try:
+            port_num = int(port or 3050)
+        except (TypeError, ValueError):
+            port_num = 3050
+        host_name = (host or "127.0.0.1").strip() or "127.0.0.1"
+        script = """
+SET LIST ON;
+SELECT
+  COUNT(*) AS QTD,
+  COALESCE(SUM(T.TOT_NF), 0) AS TOTAL,
+  MIN(V.DT_EMISSAO) AS DT_MIN,
+  MAX(V.DT_EMISSAO) AS DT_MAX
+FROM TB_NFVENDA V
+LEFT JOIN TB_NFVENDA_TOT T ON T.ID_NFVENDA = V.ID_NFVENDA
+WHERE V.NF_MODELO IN ('55', '65');
+"""
+        try:
+            text = _run_isql(isql, f"{host_name}/{port_num}:{clean_path}", user, password, script, timeout=120)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "odsInfo": ods}
+
+        found: Dict[str, str] = {}
+        for line in text.splitlines():
+            match = re.match(r"^([A-Z0-9_]+)\s+(.+)$", line.strip())
+            if match:
+                found[match.group(1)] = match.group(2).strip()
+        sales_count = int(float(found.get("QTD") or 0))
+        total_value = round(_parse_decimal(found.get("TOTAL")), 2)
+        self.active_connection_info = {
+            "host": host_name,
+            "port": port_num,
+            "database": fdb_path,
+            "user": user,
+            "sourceMode": "CLIPP_FDB_REAL",
+            "lastSyncAt": None,
+            "odsInfo": ods,
+            "probedSalesCount": sales_count,
+        }
+        return {
+            "ok": True,
+            "salesCount": sales_count,
+            "totalValue": total_value,
+            "minDate": _validated_iso_date(found.get("DT_MIN")),
+            "maxDate": _validated_iso_date(found.get("DT_MAX")),
+            "odsInfo": ods,
+        }
+
     def sync_clipp_fdb_to_local(
         self,
         fdb_path: str,
@@ -1076,12 +1583,21 @@ class LocalDatabaseManager:
         e `tb_nfe_canc` da base Clipp (`CLIPP.FDB`) no período informado e sincroniza com as tabelas
         locais de auditoria para análise instantânea no Dashboard.
         """
-        extracted = extract_clipp_fdb_sales(fdb_path, dt_inicio=dt_inicio, dt_fim=dt_fim)
+        extracted = extract_clipp_fdb_sales(
+            fdb_path,
+            dt_inicio=dt_inicio,
+            dt_fim=dt_fim,
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+        )
         if not extracted.get("isClippFdb"):
             return {
                 "ok": False,
                 "success": False,
-                "error": "O arquivo informado não contém as páginas de tb_nfvenda/tb_nfe do Clipp ou é uma base de demonstração.",
+                "error": extracted.get("error")
+                or "O arquivo informado não contém as páginas de tb_nfvenda/tb_nfe do Clipp ou é uma base de demonstração.",
                 "odsInfo": extracted.get("odsInfo"),
             }
 
@@ -1240,6 +1756,12 @@ class LocalDatabaseManager:
             "canceledCount": canc_count,
             "inutilizedCount": inut_count,
             "dPlus1Count": d1_count,
+            "totalValue": round(
+                sum(float(s.get("tot_nf") or 0.0) for s in sales if str(s.get("status")) == "100"),
+                2,
+            ),
+            "readMode": extracted.get("readMode"),
+            "salesSpan": extracted.get("salesSpan"),
         }
 
     def query_clipp_audit_dataset(
