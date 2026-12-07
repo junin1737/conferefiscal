@@ -434,6 +434,38 @@ class TestConfereFiscalPythonApp(unittest.TestCase):
         }
         self.assertIn("1004", aut16_nums)
 
+        # Testa deduplicação estrita por (modelo, número) derivado dos 44 dígitos da chave,
+        # mesmo quando os arquivos têm nomes diferentes e chaves diferentes (ex.: contingência vs normal)
+        xml_sem_prot = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <NFe xmlns="http://www.portalfiscal.inf.br/nfe">
+          <infNFe Id="NFe35261012345678000199650010000010019000010012" versao="4.00">
+            <ide><mod>65</mod><serie>1</serie><nNF>1001</nNF><dhEmi>2026-10-15T09:15:00-03:00</dhEmi><tpNF>1</tpNF><finNFe>1</finNFe></ide>
+            <emit><CNPJ>12345678000199</CNPJ><xNome>TESTE</xNome></emit>
+            <total><ICMSTot><vProd>100.00</vProd><vNF>100.00</vNF></ICMSTot></total>
+          </infNFe>
+        </NFe>"""
+        xml_autorizado = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">
+          <NFe>
+            <infNFe Id="NFe35261012345678000199650010000010011000010015" versao="4.00">
+              <ide><mod>65</mod><serie>1</serie><nNF>1001</nNF><dhEmi>2026-10-15T09:15:00-03:00</dhEmi><tpNF>1</tpNF><finNFe>1</finNFe></ide>
+              <emit><CNPJ>12345678000199</CNPJ><xNome>TESTE</xNome></emit>
+              <total><ICMSTot><vProd>100.00</vProd><vNF>100.00</vNF></ICMSTot></total>
+            </infNFe>
+          </NFe>
+          <protNFe versao="4.00"><infProt><chNFe>35261012345678000199650010000010011000010015</chNFe><dhRecbto>2026-10-15T09:15:04-03:00</dhRecbto><nProt>135260000100101</nProt><cStat>100</cStat><xMotivo>Autorizado o uso da NF-e</xMotivo></infProt></protNFe>
+        </nfeProc>"""
+        ext_diff = extract_xml_containers(
+            [
+                {"name": "nomenclatura_A_contingencia.xml", "buffer": xml_sem_prot},
+                {"name": "35261012345678000199650010000010011000010015-procNFe.xml", "buffer": xml_autorizado},
+            ]
+        )
+        exp_diff = export_deduplicated_xmls_zip(ext_diff["xmlEntries"], dt_inicio="2026-10-01", dt_fim="2026-10-31", date_field="issueDate")
+        self.assertEqual(exp_diff["exportedCount"], 1)
+        self.assertEqual(exp_diff["duplicatesRemovedCount"], 1)
+        self.assertEqual(exp_diff["exportedFileNames"], ["35261012345678000199650010000010011000010015.xml"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

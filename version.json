@@ -1,14 +1,15 @@
 {
   "appName": "ConfereFiscal",
-  "version": "1.2.8",
+  "version": "1.2.9",
   "channel": "stable",
   "releaseDate": "2026-12-07",
   "repository": "junin1737/conferefiscal",
   "repositoryUrl": "https://github.com/junin1737/conferefiscal",
   "branch": "main",
   "installerAssetName": "Instalador_ConfereFiscal_Setup.exe",
-  "portableAssetName": "ConfereFiscal_Portatil_v1.2.8.zip",
+  "portableAssetName": "ConfereFiscal_Portatil_v1.2.9.zip",
   "changelog": [
+    "v1.2.9 - Deduplicação de XMLs estritamente pelos 44 dígitos da chave (1 por número e modelo)",
     "v1.2.8 - Botão para exportar XMLs sem duplicados (.zip) por data de emissão ou por data de autorização",
     "v1.2.7 - A verificação de atualização passa a enxergar a versão nova na hora",
     "v1.2.6 - Leitura das vendas do banco Clipp pelo Firebird, com notas e valores do período",
@@ -27,6 +28,11 @@
     "v1.0.0 - Lançamento inicial do Dashboard Executivo de Conciliação e Auditoria Fiscal (NF-e 55 / NFC-e 65 / Firebird / XML / PDF)"
   ],
   "history": [
+    {
+      "version": "1.2.9",
+      "date": "2026-12-07",
+      "summary": "Deduplicação de XMLs estritamente pelos 44 dígitos da chave (1 por número e modelo)"
+    },
     {
       "version": "1.2.8",
       "date": "2026-12-07",

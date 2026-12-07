@@ -897,6 +897,7 @@ def analyze_extracted_xmls(xml_entries: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     by_sha = {}
     by_key = {}
+    by_model_num = {}
     for doc in documents:
         doc["isDuplicate"] = False
         doc["duplicateReason"] = None
@@ -909,13 +910,23 @@ def analyze_extracted_xmls(xml_entries: List[Dict[str, Any]]) -> Dict[str, Any]:
             continue
         by_sha[doc["sha256"]] = doc
 
-        if doc.get("accessKey") and len(doc["accessKey"]) == 44:
-            if doc["accessKey"] in by_key:
-                first = by_key[doc["accessKey"]]
+        key44, k_model, k_number = _extract_key44_and_model_number(doc)
+        if len(key44) == 44:
+            if key44 in by_key:
+                first = by_key[key44]
                 doc["isDuplicate"] = True
-                doc["duplicateReason"] = f"Chave de acesso {doc['accessKey']} duplicada em '{first['displayPath']}'."
+                doc["duplicateReason"] = f"Chave de acesso {key44} duplicada em '{first['displayPath']}'."
                 continue
-            by_key[doc["accessKey"]] = doc
+            by_key[key44] = doc
+
+        if doc.get("recordKind") in ("DOCUMENTO_FISCAL", "NAO_VENDA") and k_model and k_number:
+            mn_sig = (k_model, k_number)
+            if mn_sig in by_model_num:
+                first = by_model_num[mn_sig]
+                doc["isDuplicate"] = True
+                doc["duplicateReason"] = f"Nota modelo {k_model} número {k_number} duplicada em '{first['displayPath']}'."
+                continue
+            by_model_num[mn_sig] = doc
 
     auth_sales = [d for d in documents if d.get("isSaleDocument") and d.get("status") == "AUTORIZADO" and not d.get("isDuplicate")]
     auth_55 = [d for d in auth_sales if str(d.get("model")) == "55"]
@@ -960,6 +971,38 @@ def analyze_extracted_xmls(xml_entries: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _extract_key44_and_model_number(
+    parsed: Dict[str, Any],
+    entry: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str, str]:
+    """
+    Extrai os 44 dígitos da chave de acesso (do conteúdo do XML ou, como fallback,
+    do nome do arquivo) e deriva/valida o par (modelo, número) diretamente dos 44 dígitos:
+      - Modelo: posições [20:22] da chave de 44 dígitos (ex.: '55' ou '65')
+      - Número: posições [25:34] da chave de 44 dígitos (sem zeros à esquerda)
+    """
+    raw_key = re.sub(r"\D", "", str(parsed.get("accessKey") or ""))
+    m44 = re.search(r"\d{44}", raw_key)
+    key44 = m44.group(0) if m44 else ""
+
+    if not key44 and entry:
+        fname_digits = re.sub(r"\D", "", str(entry.get("fileName") or entry.get("internalPath") or ""))
+        m44_f = re.search(r"\d{44}", fname_digits)
+        if m44_f:
+            key44 = m44_f.group(0)
+
+    if len(key44) == 44:
+        model = key44[20:22]
+        num_digits = key44[25:34]
+        number = str(int(num_digits)) if num_digits.isdigit() else str(parsed.get("number") or "").strip()
+    else:
+        model = str(parsed.get("model") or "").strip()
+        raw_num = re.sub(r"\D", "", str(parsed.get("number") or ""))
+        number = str(int(raw_num)) if raw_num else str(parsed.get("number") or "").strip()
+
+    return key44, model, number
+
+
 def export_deduplicated_xmls_zip(
     xml_entries: List[Dict[str, Any]],
     dt_inicio: Optional[str] = None,
@@ -968,28 +1011,25 @@ def export_deduplicated_xmls_zip(
 ) -> Dict[str, Any]:
     """
     Gera um arquivo .zip contendo exatamente um exemplar de cada XML válido importado,
-    ignorando duplicados (tanto por conteúdo idêntico SHA-256 quanto por mesma chave de
-    acesso de 44 dígitos) e preservando integralmente os bytes originais de cada XML.
+    validando os 44 dígitos da chave de acesso para extrair (modelo, número) e garantindo
+    que seja exportado apenas 1 arquivo por (número, modelo), independentemente de nomes
+    de arquivos diferentes ou chaves divergentes para o mesmo número/modelo.
+
+    Em caso de duplicidade para o mesmo (número, modelo), prioriza o XML autorizado
+    com protocolo SEFAZ (<nfeProc>), preservando integralmente os bytes originais.
 
     Parâmetros de filtro temporal:
       - `date_field="issueDate"`: filtra pela Data de Emissão (`issueDate`) no período `[dt_inicio, dt_fim]`.
       - `date_field="authDate"`: filtra pela Data de Autorização SEFAZ (`authDate`, com fallback para `issueDate`) no período `[dt_inicio, dt_fim]`.
       - `date_field="all"` (ou sem datas): exporta todos os XMLs válidos sem filtrar por período.
     """
-    seen_sha = set()
-    seen_doc_keys = set()
-    seen_event_keys = set()
-    seen_inut_keys = set()
+    selected_by_id: Dict[Tuple[str, ...], Tuple[int, str, str, str, str, bytes, Dict[str, Any], Dict[str, Any]]] = {}
+    outside_seen_ids = set()
     used_zip_names = set()
 
-    unique_items: List[Tuple[str, bytes, Dict[str, Any]]] = []
     duplicates_removed = 0
     invalid_skipped = 0
     outside_period_skipped = 0
-    nfe55_count = 0
-    nfce65_count = 0
-    events_count = 0
-    inut_count = 0
 
     ini_iso = str(dt_inicio or "").strip()[:10]
     fim_iso = str(dt_fim or "").strip()[:10]
@@ -1023,91 +1063,82 @@ def export_deduplicated_xmls_zip(
             invalid_skipped += 1
             continue
 
-        if sha in seen_sha:
-            duplicates_removed += 1
-            continue
-
         kind = str(parsed.get("recordKind") or "DOCUMENTO_FISCAL")
-        access_key = str(parsed.get("accessKey") or "")
+        key44, model, number = _extract_key44_and_model_number(parsed, entry)
 
         if kind in ("EVENTO_CANCELAMENTO", "EVENTO_OUTRO"):
-            ev_sig = (kind, access_key, str(parsed.get("protocol") or ""))
-            if access_key and ev_sig in seen_event_keys:
-                duplicates_removed += 1
-                continue
-            if not _in_period(parsed):
-                outside_period_skipped += 1
-                seen_sha.add(sha)
-                if access_key:
-                    seen_event_keys.add(ev_sig)
-                continue
-            if access_key:
-                seen_event_keys.add(ev_sig)
-            events_count += 1
+            dedup_id = (kind, model, number) if (model and number) else (kind, key44 or sha)
         elif kind == "INUTILIZACAO":
-            inut_sig = (
-                access_key,
-                str(parsed.get("model") or ""),
-                str(parsed.get("series") or ""),
-                str(parsed.get("number") or ""),
-            )
-            if inut_sig in seen_inut_keys:
-                duplicates_removed += 1
-                continue
-            if not _in_period(parsed):
-                outside_period_skipped += 1
-                seen_sha.add(sha)
-                seen_inut_keys.add(inut_sig)
-                continue
-            seen_inut_keys.add(inut_sig)
-            inut_count += 1
+            dedup_id = ("INUT", model, str(parsed.get("series") or ""), number or key44 or sha)
         else:
-            if len(access_key) == 44 and access_key in seen_doc_keys:
+            dedup_id = ("DOC", model, number) if (model and number) else ("DOC", key44 or sha)
+
+        if not _in_period(parsed):
+            if dedup_id in selected_by_id or dedup_id in outside_seen_ids:
                 duplicates_removed += 1
-                continue
-            if not _in_period(parsed):
+            else:
                 outside_period_skipped += 1
-                seen_sha.add(sha)
-                if len(access_key) == 44:
-                    seen_doc_keys.add(access_key)
-                continue
-            if len(access_key) == 44:
-                seen_doc_keys.add(access_key)
-            if str(parsed.get("model") or "") == "55":
-                nfe55_count += 1
-            elif str(parsed.get("model") or "") == "65":
-                nfce65_count += 1
+                outside_seen_ids.add(dedup_id)
+            continue
 
-        seen_sha.add(sha)
+        score = (
+            (4 if parsed.get("protocol") else 0)
+            + (2 if parsed.get("status") == "AUTORIZADO" else 0)
+            + (1 if len(key44) == 44 else 0)
+        )
 
-        base_name = os.path.basename(str(entry.get("fileName") or entry.get("internalPath") or ""))
-        base_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", base_name).strip()
-        if not base_name:
-            base_name = f"{access_key or sha[:16]}.xml"
-        if not base_name.lower().endswith(".xml"):
-            base_name = f"{base_name}.xml"
+        if dedup_id in selected_by_id:
+            duplicates_removed += 1
+            if score > selected_by_id[dedup_id][0]:
+                selected_by_id[dedup_id] = (score, key44, model, number, kind, raw_bytes, entry, parsed)
+        else:
+            selected_by_id[dedup_id] = (score, key44, model, number, kind, raw_bytes, entry, parsed)
 
-        final_name = base_name
-        if final_name.lower() in used_zip_names:
-            stem, ext = os.path.splitext(base_name)
-            suffix_idx = 2
-            while True:
-                cand = f"{stem}_{suffix_idx}{ext}"
-                if cand.lower() not in used_zip_names:
-                    final_name = cand
-                    break
-                suffix_idx += 1
-        used_zip_names.add(final_name.lower())
-        unique_items.append((final_name, raw_bytes, parsed))
+    nfe55_count = 0
+    nfce65_count = 0
+    events_count = 0
+    inut_count = 0
+    exported_names: List[str] = []
 
     out_buf = io.BytesIO()
     with zipfile.ZipFile(out_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for fname, raw_bytes, _ in unique_items:
-            zf.writestr(fname, raw_bytes)
+        for _score, key44, model, _number, kind, raw_bytes, entry, _parsed in selected_by_id.values():
+            if kind in ("EVENTO_CANCELAMENTO", "EVENTO_OUTRO"):
+                events_count += 1
+                base_name = f"{key44}-evento.xml" if len(key44) == 44 else os.path.basename(str(entry.get("fileName") or ""))
+            elif kind == "INUTILIZACAO":
+                inut_count += 1
+                base_name = os.path.basename(str(entry.get("fileName") or entry.get("internalPath") or ""))
+            else:
+                if model == "55":
+                    nfe55_count += 1
+                elif model == "65":
+                    nfce65_count += 1
+                base_name = f"{key44}.xml" if len(key44) == 44 else os.path.basename(str(entry.get("fileName") or ""))
+
+            base_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", base_name).strip()
+            if not base_name:
+                base_name = f"{key44 or 'xml_unico'}.xml"
+            if not base_name.lower().endswith(".xml"):
+                base_name = f"{base_name}.xml"
+
+            final_name = base_name
+            if final_name.lower() in used_zip_names:
+                stem, ext = os.path.splitext(base_name)
+                suffix_idx = 2
+                while True:
+                    cand = f"{stem}_{suffix_idx}{ext}"
+                    if cand.lower() not in used_zip_names:
+                        final_name = cand
+                        break
+                    suffix_idx += 1
+            used_zip_names.add(final_name.lower())
+            zf.writestr(final_name, raw_bytes)
+            exported_names.append(final_name)
 
     return {
         "zipBytes": out_buf.getvalue(),
-        "exportedCount": len(unique_items),
+        "exportedCount": len(exported_names),
         "totalInputCount": len(xml_entries or []),
         "duplicatesRemovedCount": duplicates_removed,
         "invalidSkippedCount": invalid_skipped,
@@ -1119,7 +1150,7 @@ def export_deduplicated_xmls_zip(
         "dateField": date_field if apply_period else "all",
         "dtInicio": ini_iso if apply_period else None,
         "dtFim": fim_iso if apply_period else None,
-        "exportedFileNames": [fname for fname, _, _ in unique_items],
+        "exportedFileNames": exported_names,
     }
 
 
