@@ -466,6 +466,24 @@ class TestConfereFiscalPythonApp(unittest.TestCase):
         self.assertEqual(exp_diff["duplicatesRemovedCount"], 1)
         self.assertEqual(exp_diff["exportedFileNames"], ["35261012345678000199650010000010011000010015.xml"])
 
+        # Verifica também que analyze_extracted_xmls mantém o XML AUTORIZADO mesmo quando SEM_PROTOCOLO vem antes
+        ana_diff = analyze_extracted_xmls(ext_diff["xmlEntries"])
+        self.assertEqual(ana_diff["summary"]["authorizedSalesCount"], 1)
+        self.assertEqual(ana_diff["summary"]["duplicateCount"], 1)
+
+        # Verifica filtro de exportação de acordo com banco/relatório (allowed_keys + allowed_model_numbers)
+        exp_ref = export_deduplicated_xmls_zip(
+            ext_diff["xmlEntries"],
+            dt_inicio="2026-10-01",
+            dt_fim="2026-10-31",
+            date_field="authDate",
+            allowed_keys={"35261012345678000199650010000010011000010015"},
+            allowed_model_numbers={("65", "1001")},
+            only_authorized=True,
+        )
+        self.assertEqual(exp_ref["exportedCount"], 1)
+        self.assertEqual(exp_ref["exportedFileNames"], ["35261012345678000199650010000010011000010015.xml"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

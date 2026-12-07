@@ -895,9 +895,16 @@ def analyze_extracted_xmls(xml_entries: List[Dict[str, Any]]) -> Dict[str, Any]:
         if key not in matched_cancel_keys:
             documents.append(evt)
 
-    by_sha = {}
-    by_key = {}
-    by_model_num = {}
+    def _doc_priority(doc_obj: Dict[str, Any], k44: str) -> int:
+        return (
+            (4 if doc_obj.get("protocol") else 0)
+            + (2 if doc_obj.get("status") == "AUTORIZADO" else 0)
+            + (1 if len(k44) == 44 else 0)
+        )
+
+    by_sha: Dict[str, Dict[str, Any]] = {}
+    by_key: Dict[str, Dict[str, Any]] = {}
+    by_model_num: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for doc in documents:
         doc["isDuplicate"] = False
         doc["duplicateReason"] = None
@@ -911,22 +918,43 @@ def analyze_extracted_xmls(xml_entries: List[Dict[str, Any]]) -> Dict[str, Any]:
         by_sha[doc["sha256"]] = doc
 
         key44, k_model, k_number = _extract_key44_and_model_number(doc)
-        if len(key44) == 44:
-            if key44 in by_key:
-                first = by_key[key44]
+        doc_score = _doc_priority(doc, key44)
+
+        if len(key44) == 44 and key44 in by_key:
+            first = by_key[key44]
+            first_k44, _, _ = _extract_key44_and_model_number(first)
+            if doc_score > _doc_priority(first, first_k44):
+                first["isDuplicate"] = True
+                first["duplicateReason"] = f"Chave de acesso {key44} substituída por cópia autorizada em '{doc['displayPath']}'."
+                by_key[key44] = doc
+                if doc.get("recordKind") in ("DOCUMENTO_FISCAL", "NAO_VENDA") and k_model and k_number:
+                    by_model_num[(k_model, k_number)] = doc
+            else:
                 doc["isDuplicate"] = True
                 doc["duplicateReason"] = f"Chave de acesso {key44} duplicada em '{first['displayPath']}'."
-                continue
-            by_key[key44] = doc
+            continue
 
         if doc.get("recordKind") in ("DOCUMENTO_FISCAL", "NAO_VENDA") and k_model and k_number:
             mn_sig = (k_model, k_number)
             if mn_sig in by_model_num:
                 first = by_model_num[mn_sig]
-                doc["isDuplicate"] = True
-                doc["duplicateReason"] = f"Nota modelo {k_model} número {k_number} duplicada em '{first['displayPath']}'."
+                first_k44, _, _ = _extract_key44_and_model_number(first)
+                if doc_score > _doc_priority(first, first_k44):
+                    first["isDuplicate"] = True
+                    first["duplicateReason"] = (
+                        f"Nota modelo {k_model} número {k_number} substituída por cópia autorizada em '{doc['displayPath']}'."
+                    )
+                    by_model_num[mn_sig] = doc
+                    if len(key44) == 44:
+                        by_key[key44] = doc
+                else:
+                    doc["isDuplicate"] = True
+                    doc["duplicateReason"] = f"Nota modelo {k_model} número {k_number} duplicada em '{first['displayPath']}'."
                 continue
             by_model_num[mn_sig] = doc
+
+        if len(key44) == 44:
+            by_key[key44] = doc
 
     auth_sales = [d for d in documents if d.get("isSaleDocument") and d.get("status") == "AUTORIZADO" and not d.get("isDuplicate")]
     auth_55 = [d for d in auth_sales if str(d.get("model")) == "55"]
@@ -1008,6 +1036,9 @@ def export_deduplicated_xmls_zip(
     dt_inicio: Optional[str] = None,
     dt_fim: Optional[str] = None,
     date_field: str = "all",
+    allowed_keys: Optional[set] = None,
+    allowed_model_numbers: Optional[set] = None,
+    only_authorized: bool = False,
 ) -> Dict[str, Any]:
     """
     Gera um arquivo .zip contendo exatamente um exemplar de cada XML válido importado,
@@ -1015,8 +1046,10 @@ def export_deduplicated_xmls_zip(
     que seja exportado apenas 1 arquivo por (número, modelo), independentemente de nomes
     de arquivos diferentes ou chaves divergentes para o mesmo número/modelo.
 
-    Em caso de duplicidade para o mesmo (número, modelo), prioriza o XML autorizado
-    com protocolo SEFAZ (<nfeProc>), preservando integralmente os bytes originais.
+    Quando `allowed_keys` e/ou `allowed_model_numbers` são informados (a partir do banco
+    de dados e/ou do relatório PDF no período), exporta somente os XMLs correspondentes
+    a essas notas, priorizando sempre a chave exata de 44 dígitos presente no banco/relatório
+    e o XML autorizado com protocolo SEFAZ (<nfeProc>).
 
     Parâmetros de filtro temporal:
       - `date_field="issueDate"`: filtra pela Data de Emissão (`issueDate`) no período `[dt_inicio, dt_fim]`.
@@ -1030,16 +1063,28 @@ def export_deduplicated_xmls_zip(
     duplicates_removed = 0
     invalid_skipped = 0
     outside_period_skipped = 0
+    not_in_reference_skipped = 0
+    unprotocolled_skipped = 0
 
     ini_iso = str(dt_inicio or "").strip()[:10]
     fim_iso = str(dt_fim or "").strip()[:10]
     apply_period = date_field in ("issueDate", "authDate") and bool(ini_iso or fim_iso)
 
+    norm_allowed_keys = {re.sub(r"\D", "", str(k)) for k in (allowed_keys or set()) if len(re.sub(r"\D", "", str(k))) == 44}
+    norm_allowed_mn = {
+        (str(m).strip(), str(int(re.sub(r"\D", "", str(n)) or 0)))
+        for (m, n) in (allowed_model_numbers or set())
+        if str(m).strip() and re.sub(r"\D", "", str(n))
+    }
+    has_reference_filter = bool(norm_allowed_keys or norm_allowed_mn)
+
     def _in_period(parsed_doc: Dict[str, Any]) -> bool:
         if not apply_period:
             return True
         if date_field == "authDate":
-            d_val = str(parsed_doc.get("authDate") or parsed_doc.get("issueDate") or "").strip()[:10]
+            d_val = str(parsed_doc.get("authDate") or "").strip()[:10]
+            if not d_val:
+                d_val = str(parsed_doc.get("issueDate") or "").strip()[:10]
         else:
             d_val = str(parsed_doc.get("issueDate") or parsed_doc.get("authDate") or "").strip()[:10]
         if not d_val or len(d_val) != 10:
@@ -1073,7 +1118,18 @@ def export_deduplicated_xmls_zip(
         else:
             dedup_id = ("DOC", model, number) if (model and number) else ("DOC", key44 or sha)
 
-        if not _in_period(parsed):
+        if only_authorized and kind in ("DOCUMENTO_FISCAL", "NAO_VENDA") and parsed.get("status") != "AUTORIZADO":
+            unprotocolled_skipped += 1
+            continue
+
+        exact_key_match = bool(len(key44) == 44 and key44 in norm_allowed_keys)
+        mn_match = bool(model and number and (model, number) in norm_allowed_mn)
+
+        if has_reference_filter:
+            if not (exact_key_match or mn_match):
+                not_in_reference_skipped += 1
+                continue
+        elif not _in_period(parsed):
             if dedup_id in selected_by_id or dedup_id in outside_seen_ids:
                 duplicates_removed += 1
             else:
@@ -1082,7 +1138,8 @@ def export_deduplicated_xmls_zip(
             continue
 
         score = (
-            (4 if parsed.get("protocol") else 0)
+            (8 if exact_key_match else 0)
+            + (4 if parsed.get("protocol") else 0)
             + (2 if parsed.get("status") == "AUTORIZADO" else 0)
             + (1 if len(key44) == 44 else 0)
         )
@@ -1143,6 +1200,9 @@ def export_deduplicated_xmls_zip(
         "duplicatesRemovedCount": duplicates_removed,
         "invalidSkippedCount": invalid_skipped,
         "outsidePeriodSkippedCount": outside_period_skipped,
+        "notInReferenceSkippedCount": not_in_reference_skipped,
+        "unprotocolledSkippedCount": unprotocolled_skipped,
+        "filteredByReference": has_reference_filter,
         "nfe55Count": nfe55_count,
         "nfce65Count": nfce65_count,
         "eventsCount": events_count,

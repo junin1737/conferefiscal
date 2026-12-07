@@ -2317,8 +2317,8 @@ class ConfereFiscalDesktopApp:
 
         win = tk.Toplevel(self.root)
         win.title("Exportar XMLs sem duplicados (.zip)")
-        win.geometry("540x380")
-        win.minsize(500, 350)
+        win.geometry("560x450")
+        win.minsize(520, 420)
         win.configure(bg=PALETTE["app_bg"])
         win.transient(self.root)
         win.grab_set()
@@ -2412,6 +2412,75 @@ class ConfereFiscalDesktopApp:
                 padx=22,
             ).pack(anchor="w", pady=(0, 8))
 
+        has_db_or_pdf = bool((self.last_db_audit_data and (self.last_db_audit_data.get("rowsByEmissao") or self.last_db_audit_data.get("rowsByAutorizacao"))) or self.pdf_records)
+        var_match_ref = tk.BooleanVar(value=has_db_or_pdf and periodo_valido)
+        chk_ref = tk.Checkbutton(
+            card_inner,
+            text="Exportar somente notas que constam no banco / relatório do período (1 de cada, autorizadas)",
+            variable=var_match_ref,
+            state="normal" if (has_db_or_pdf and periodo_valido) else "disabled",
+            bg=PALETTE["card_bg"],
+            fg=PALETTE["text_primary"],
+            selectcolor="#f1f5f9",
+            activebackground=PALETTE["card_bg"],
+            font=("Segoe UI", 8, "bold"),
+            wraplength=490,
+            justify="left",
+        )
+        chk_ref.pack(anchor="w", pady=(4, 2))
+        tk.Label(
+            card_inner,
+            text="Ignora XMLs sem protocolo SEFAZ e notas fora do banco/relatório, priorizando a chave exata de 44 dígitos.",
+            bg=PALETTE["card_bg"],
+            fg=PALETTE["text_muted"],
+            font=("Segoe UI", 8),
+            padx=22,
+            wraplength=480,
+            justify="left",
+        ).pack(anchor="w")
+
+        def _collect_reference_filters(chosen_mode: str) -> Tuple[Optional[set], Optional[set], int]:
+            """Coleta as chaves de 44 dígitos e pares (modelo, número) presentes no banco e/ou relatório PDF."""
+            if not var_match_ref.get() or chosen_mode == "all" or not periodo_valido:
+                return None, None, 0
+
+            allowed_keys = set()
+            allowed_mn = set()
+            db_data = self.last_db_audit_data or {}
+
+            db_rows = db_data.get("rowsByAutorizacao" if chosen_mode == "authDate" else "rowsByEmissao") or []
+            for r in db_rows:
+                if str(r.get("STATUS") or "100") not in ("100", "150", "A"):
+                    continue
+                k44 = re.sub(r"\D", "", str(r.get("ID_NFE") or ""))
+                if len(k44) == 44:
+                    allowed_keys.add(k44)
+                mod = str(r.get("NF_MODELO") or "").strip()
+                num = re.sub(r"\D", "", str(r.get("NF_NUMERO") or ""))
+                if mod and num:
+                    allowed_mn.add((mod, str(int(num))))
+
+            for pr in self.pdf_records or []:
+                st_p = str(pr.get("status") or "AUTORIZADO").upper()
+                if st_p != "AUTORIZADO":
+                    continue
+                d_p = str(pr.get("authDate" if chosen_mode == "authDate" else "issueDate") or pr.get("issueDate") or "")[:10]
+                if d_p and len(d_p) == 10:
+                    if dt_ini_iso and d_p < dt_ini_iso:
+                        continue
+                    if dt_fim_iso and d_p > dt_fim_iso:
+                        continue
+                k44 = re.sub(r"\D", "", str(pr.get("accessKey") or ""))
+                if len(k44) == 44:
+                    allowed_keys.add(k44)
+                mod = str(pr.get("model") or "65").strip()
+                num = re.sub(r"\D", "", str(pr.get("number") or ""))
+                if mod and num:
+                    allowed_mn.add((mod, str(int(num))))
+
+            expected_total = len(allowed_mn) if allowed_mn else len(allowed_keys)
+            return (allowed_keys or None), (allowed_mn or None), expected_total
+
         def _do_export() -> None:
             chosen_mode = var_mode.get()
             mode_slug = {
@@ -2446,11 +2515,16 @@ class ConfereFiscalDesktopApp:
             try:
                 win.config(cursor="watch")
                 win.update_idletasks()
+                allowed_keys, allowed_mn, expected_ref = _collect_reference_filters(chosen_mode)
+                only_auth = bool(allowed_keys or allowed_mn)
                 res = export_deduplicated_xmls_zip(
                     self.xml_entries,
                     dt_inicio=dt_ini_iso if chosen_mode != "all" else None,
                     dt_fim=dt_fim_iso if chosen_mode != "all" else None,
                     date_field=chosen_mode,
+                    allowed_keys=allowed_keys,
+                    allowed_model_numbers=allowed_mn,
+                    only_authorized=only_auth,
                 )
                 if res["exportedCount"] == 0:
                     messagebox.showwarning(
@@ -2481,9 +2555,24 @@ class ConfereFiscalDesktopApp:
                 detalhes.append(f"Inutilizações: {res['inutCount']}")
             det_str = f"\n• Composição: {'  •  '.join(detalhes)}" if detalhes else ""
             inv_str = f"\n• XMLs inválidos ignorados: {res['invalidSkippedCount']}" if res["invalidSkippedCount"] else ""
+            unp_str = (
+                f"\n• XMLs sem protocolo SEFAZ ignorados: {res['unprotocolledSkippedCount']}"
+                if res.get("unprotocolledSkippedCount")
+                else ""
+            )
+            ref_str = (
+                f"\n• Notas fora do banco/relatório no período: {res['notInReferenceSkippedCount']}"
+                if res.get("notInReferenceSkippedCount")
+                else ""
+            )
             out_str = (
                 f"\n• Fora do período ({mode_label}): {res['outsidePeriodSkippedCount']}"
                 if res.get("outsidePeriodSkippedCount")
+                else ""
+            )
+            exp_ref_str = (
+                f" (de {expected_ref} esperadas no banco/relatório)"
+                if res.get("filteredByReference") and expected_ref
                 else ""
             )
 
@@ -2492,8 +2581,8 @@ class ConfereFiscalDesktopApp:
                 f"Arquivo salvo com sucesso em:\n{path}\n\n"
                 f"• Critério: {mode_label}\n"
                 f"• Total de XMLs carregados: {res['totalInputCount']}\n"
-                f"• Duplicados ignorados: {res['duplicatesRemovedCount']}{out_str}{inv_str}\n"
-                f"• XMLs únicos exportados (um de cada): {res['exportedCount']}{det_str}",
+                f"• Duplicados ignorados: {res['duplicatesRemovedCount']}{unp_str}{ref_str}{out_str}{inv_str}\n"
+                f"• XMLs únicos exportados (1 por número/modelo): {res['exportedCount']}{exp_ref_str}{det_str}",
                 parent=win,
             )
 
