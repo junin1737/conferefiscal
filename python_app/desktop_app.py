@@ -20,6 +20,7 @@ from python_app.fiscal_parsers import (
     extract_xml_containers,
     extract_xml_from_folder,
     analyze_extracted_xmls,
+    export_deduplicated_xmls_zip,
     parse_sales_pdf_bytes,
 )
 from python_app.reconciliation_engine import (
@@ -633,6 +634,20 @@ class ConfereFiscalDesktopApp:
                      fg="#38bdf8", pady=5, font=("Segoe UI", 9, "bold")).pack(side="left", fill="x", expand=True, padx=(0, 4))
         ModernButton(r_exp, text="PDF", command=self.export_pdf_dialog, bg="#1e293b", hover_bg="#334155",
                      fg="#38bdf8", pady=5, font=("Segoe UI", 9, "bold")).pack(side="left", fill="x", expand=True)
+
+        r_exp_xml = tk.Frame(c4, bg=PALETTE["sb_card"])
+        r_exp_xml.pack(fill="x", pady=(4, 0))
+        self.btn_export_unique_xmls = ModernButton(
+            r_exp_xml,
+            text="XMLs sem duplicados (.zip)",
+            command=self.export_unique_xmls_dialog,
+            bg="#065f46",
+            hover_bg="#047857",
+            fg="#ffffff",
+            pady=5,
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.btn_export_unique_xmls.pack(fill="x")
 
 
     def _toggle_advanced_db(self) -> None:
@@ -1529,8 +1544,10 @@ class ConfereFiscalDesktopApp:
         self.xml_summary = ana["summary"]
         s = self.xml_summary
 
+        dup_count = int(s.get("duplicateCount") or 0)
+        dup_txt = f" ({dup_count} duplicados ignorados)" if dup_count > 0 else ""
         self.lbl_sidebar_xml_status.config(
-            text=(f"✓ {s['totalDocumentsParsed']} XMLs lidos\n"
+            text=(f"✓ {s['totalDocumentsParsed'] - dup_count} XMLs únicos{dup_txt}\n"
                   f"NF-e: {s['nfe55Count']} ({_fmt_brl(s['nfe55TotalValue'])})  •  NFC-e: {s['nfce65Count']} ({_fmt_brl(s['nfce65TotalValue'])})"),
             fg="#34d399",
         )
@@ -1543,10 +1560,11 @@ class ConfereFiscalDesktopApp:
 
         min_d = s.get("minIssueDate") or s.get("minAuthDate")
         max_d = s.get("maxIssueDate") or s.get("maxAuthDate")
+        dup_line = f"\n• XMLs duplicados ignorados: {dup_count}" if dup_count > 0 else ""
         messagebox.showinfo(
             "XMLs importados",
             f"Origem: {', '.join(self.loaded_archive_names)}\n\n"
-            f"• Arquivos XML lidos: {s['totalFilesExtracted']}\n"
+            f"• Arquivos XML lidos: {s['totalFilesExtracted']}{dup_line}\n"
             f"• Datas das notas: {_fmt_date_br(min_d)} até {_fmt_date_br(max_d)}\n\n"
             f"• NF-e (modelo 55) autorizadas: {s['nfe55Count']} — {_fmt_brl(s['nfe55TotalValue'])}\n"
             f"• NFC-e (modelo 65) autorizadas: {s['nfce65Count']} — {_fmt_brl(s['nfce65TotalValue'])}\n"
@@ -2278,6 +2296,231 @@ class ConfereFiscalDesktopApp:
 
     def export_pdf_dialog(self) -> None:
         self._export_current_screen("pdf")
+
+    def export_unique_xmls_dialog(self) -> None:
+        """
+        Abre a janela de exportação de XMLs sem duplicados (.zip), permitindo escolher
+        o critério temporal (Por data de emissão, Por data de autorização SEFAZ ou Todos)
+        e salvar um exemplar de cada XML válido preservando os arquivos originais.
+        """
+        if not self.xml_entries:
+            messagebox.showwarning(
+                "Nenhum XML carregado",
+                "Importe primeiro os arquivos XML (.zip, .rar ou pasta) no passo 3 para exportar sem duplicados.",
+            )
+            return
+
+        has_period = bool(self.period_filter_applied and self.applied_dt_inicio_iso and self.applied_dt_fim_iso)
+        dt_ini_iso = self.applied_dt_inicio_iso if has_period else normalize_iso_date(self.var_dt_inicio.get().strip())
+        dt_fim_iso = self.applied_dt_fim_iso if has_period else normalize_iso_date(self.var_dt_fim.get().strip())
+        periodo_valido = bool(dt_ini_iso and dt_fim_iso and len(dt_ini_iso) == 10 and len(dt_fim_iso) == 10)
+
+        win = tk.Toplevel(self.root)
+        win.title("Exportar XMLs sem duplicados (.zip)")
+        win.geometry("540x380")
+        win.minsize(500, 350)
+        win.configure(bg=PALETTE["app_bg"])
+        win.transient(self.root)
+        win.grab_set()
+        if self.icon_photo is not None:
+            try:
+                win.iconphoto(False, self.icon_photo)
+            except Exception:
+                pass
+
+        hdr = tk.Frame(win, bg=PALETTE["sb_bg"], padx=16, pady=12)
+        hdr.pack(fill="x")
+        tk.Label(
+            hdr,
+            text="Exportar XMLs sem duplicados (.zip)",
+            bg=PALETTE["sb_bg"],
+            fg="#ffffff",
+            font=("Segoe UI", 12, "bold"),
+        ).pack(anchor="w")
+        per_label = (
+            f"Período ativo: {_fmt_date_br(dt_ini_iso)} até {_fmt_date_br(dt_fim_iso)}"
+            if periodo_valido
+            else "Nenhum período definido (exportará todos os XMLs únicos carregados)"
+        )
+        tk.Label(
+            hdr,
+            text=per_label,
+            bg=PALETTE["sb_bg"],
+            fg="#38bdf8",
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(2, 0))
+
+        body = tk.Frame(win, bg=PALETTE["app_bg"], padx=16, pady=12)
+        body.pack(fill="both", expand=True)
+
+        card_outer, card_inner = self._create_surface_card(body, accent_top=PALETTE["emerald"], padx=14, pady=12)
+        card_outer.pack(fill="both", expand=True, pady=(0, 10))
+
+        tk.Label(
+            card_inner,
+            text="Escolha como deseja filtrar os XMLs na exportação (sempre 1 exemplar de cada):",
+            bg=PALETTE["card_bg"],
+            fg=PALETTE["text_primary"],
+            font=("Segoe UI", 9, "bold"),
+            justify="left",
+        ).pack(anchor="w", pady=(0, 10))
+
+        default_mode = (self.var_date_base.get() or "issueDate") if periodo_valido else "all"
+        var_mode = tk.StringVar(value=default_mode)
+
+        options = [
+            (
+                "issueDate",
+                "Por data de emissão (no período selecionado)",
+                "Inclui um de cada XML cuja data de emissão esteja dentro do período.",
+                periodo_valido,
+            ),
+            (
+                "authDate",
+                "Por data de autorização SEFAZ (no período selecionado)",
+                "Inclui um de cada XML cuja data de autorização na SEFAZ esteja dentro do período.",
+                periodo_valido,
+            ),
+            (
+                "all",
+                "Todos os XMLs carregados (sem filtro de período)",
+                "Inclui um de cada XML válido importado, independente da data.",
+                True,
+            ),
+        ]
+
+        for val, title_opt, desc_opt, enabled_opt in options:
+            rb = tk.Radiobutton(
+                card_inner,
+                text=title_opt,
+                variable=var_mode,
+                value=val,
+                state="normal" if enabled_opt else "disabled",
+                bg=PALETTE["card_bg"],
+                fg=PALETTE["text_primary"],
+                selectcolor="#f1f5f9",
+                activebackground=PALETTE["card_bg"],
+                font=("Segoe UI", 9, "bold"),
+            )
+            rb.pack(anchor="w")
+            tk.Label(
+                card_inner,
+                text=desc_opt,
+                bg=PALETTE["card_bg"],
+                fg=PALETTE["text_muted"],
+                font=("Segoe UI", 8),
+                padx=22,
+            ).pack(anchor="w", pady=(0, 8))
+
+        def _do_export() -> None:
+            chosen_mode = var_mode.get()
+            mode_slug = {
+                "issueDate": "emissao",
+                "authDate": "autorizacao",
+                "all": "todos",
+            }.get(chosen_mode, "todos")
+            mode_label = {
+                "issueDate": "Por data de emissão",
+                "authDate": "Por data de autorização (SEFAZ)",
+                "all": "Todos os XMLs carregados (sem filtro de período)",
+            }.get(chosen_mode, "Todos")
+
+            if chosen_mode in ("issueDate", "authDate") and periodo_valido:
+                ini_tag = _fmt_date_br(dt_ini_iso).replace("/", "-")
+                fim_tag = _fmt_date_br(dt_fim_iso).replace("/", "-")
+                default_name = f"XMLs_unicos_{mode_slug}_{ini_tag}_a_{fim_tag}.zip"
+            else:
+                default_name = "XMLs_unicos_sem_duplicados.zip"
+
+            path = filedialog.asksaveasfilename(
+                parent=win,
+                initialdir=self.last_browse_dir,
+                title=f"Salvar XMLs sem duplicados — {mode_label}",
+                defaultextension=".zip",
+                initialfile=default_name,
+                filetypes=[("Arquivo compactado (*.zip)", "*.zip")],
+            )
+            if not path:
+                return
+
+            try:
+                win.config(cursor="watch")
+                win.update_idletasks()
+                res = export_deduplicated_xmls_zip(
+                    self.xml_entries,
+                    dt_inicio=dt_ini_iso if chosen_mode != "all" else None,
+                    dt_fim=dt_fim_iso if chosen_mode != "all" else None,
+                    date_field=chosen_mode,
+                )
+                if res["exportedCount"] == 0:
+                    messagebox.showwarning(
+                        "Nenhum XML encontrado nesse critério",
+                        f"Não há XMLs válidos para exportar em '{mode_label}'.",
+                        parent=win,
+                    )
+                    return
+                Path(path).write_bytes(res["zipBytes"])
+            except PermissionError:
+                messagebox.showerror("Não foi possível salvar", f"O arquivo está aberto em outro programa?\n{path}", parent=win)
+                return
+            except Exception as exc:
+                messagebox.showerror("Erro ao exportar XMLs", f"Não foi possível gerar o arquivo .zip:\n{exc}", parent=win)
+                return
+            finally:
+                win.config(cursor="")
+
+            self.last_browse_dir = str(Path(path).parent)
+            detalhes = []
+            if res["nfe55Count"]:
+                detalhes.append(f"NF-e (55): {res['nfe55Count']}")
+            if res["nfce65Count"]:
+                detalhes.append(f"NFC-e (65): {res['nfce65Count']}")
+            if res["eventsCount"]:
+                detalhes.append(f"Eventos: {res['eventsCount']}")
+            if res["inutCount"]:
+                detalhes.append(f"Inutilizações: {res['inutCount']}")
+            det_str = f"\n• Composição: {'  •  '.join(detalhes)}" if detalhes else ""
+            inv_str = f"\n• XMLs inválidos ignorados: {res['invalidSkippedCount']}" if res["invalidSkippedCount"] else ""
+            out_str = (
+                f"\n• Fora do período ({mode_label}): {res['outsidePeriodSkippedCount']}"
+                if res.get("outsidePeriodSkippedCount")
+                else ""
+            )
+
+            messagebox.showinfo(
+                "XMLs exportados sem duplicados",
+                f"Arquivo salvo com sucesso em:\n{path}\n\n"
+                f"• Critério: {mode_label}\n"
+                f"• Total de XMLs carregados: {res['totalInputCount']}\n"
+                f"• Duplicados ignorados: {res['duplicatesRemovedCount']}{out_str}{inv_str}\n"
+                f"• XMLs únicos exportados (um de cada): {res['exportedCount']}{det_str}",
+                parent=win,
+            )
+
+        btn_bar = tk.Frame(body, bg=PALETTE["app_bg"])
+        btn_bar.pack(fill="x")
+        ModernButton(
+            btn_bar,
+            text="Salvar .zip",
+            command=_do_export,
+            bg=PALETTE["emerald"],
+            hover_bg=PALETTE["emerald_hover"],
+            fg="#ffffff",
+            padx=18,
+            pady=7,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+        ModernButton(
+            btn_bar,
+            text="Fechar",
+            command=win.destroy,
+            bg="#e2e8f0",
+            hover_bg="#cbd5e1",
+            fg=PALETTE["text_primary"],
+            padx=14,
+            pady=7,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="right")
 
     # =========================================================================
     # COPIAR DADOS DAS TABELAS (Ctrl+C, duplo clique e botão direito)

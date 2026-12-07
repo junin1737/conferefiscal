@@ -371,6 +371,69 @@ class TestConfereFiscalPythonApp(unittest.TestCase):
         self.assertEqual(len(res["reportChecks"]), 2)
         self.assertTrue(all(c["ok"] for c in res["reportChecks"]))
 
+    def test_09_export_deduplicated_xmls_zip(self) -> None:
+        """Importa dois pacotes sobrepostos com XMLs duplicados e exporta exatamente um de cada em .zip."""
+        import io
+        import zipfile
+        from python_app.fiscal_parsers import export_deduplicated_xmls_zip
+
+        zip_bytes = (self.examples_dir / "pacote_vendas_exemplo.zip").read_bytes()
+        ext_two = extract_xml_containers(
+            [
+                {"name": "lote_parte1.zip", "buffer": zip_bytes},
+                {"name": "lote_parte2.zip", "buffer": zip_bytes},
+            ]
+        )
+        # 14 entradas em cada pacote = 28 entradas ao todo
+        self.assertEqual(len(ext_two["xmlEntries"]), 28)
+
+        exp = export_deduplicated_xmls_zip(ext_two["xmlEntries"])
+        self.assertEqual(exp["totalInputCount"], 28)
+        # 1 XML inválido em cada pacote (2 inválidos ignorados) e 14 duplicados removidos -> 12 XMLs únicos válidos
+        self.assertEqual(exp["invalidSkippedCount"], 2)
+        self.assertEqual(exp["duplicatesRemovedCount"], 14)
+        self.assertEqual(exp["exportedCount"], 12)
+
+        with zipfile.ZipFile(io.BytesIO(exp["zipBytes"]), "r") as zf:
+            names = zf.namelist()
+            self.assertEqual(len(names), 12)
+            self.assertEqual(len(set(names)), 12)
+            # Reanalisa o ZIP exportado: deve ter 0 duplicados e 0 inválidos
+            re_ext = extract_xml_containers([{"name": "exportado_unicos.zip", "buffer": exp["zipBytes"]}])
+            re_ana = analyze_extracted_xmls(re_ext["xmlEntries"])
+            self.assertEqual(re_ana["summary"]["duplicateCount"], 0)
+            self.assertEqual(re_ana["summary"]["invalidCount"], 0)
+            self.assertEqual(re_ana["summary"]["authorizedSalesCount"], 8)
+
+        # Testa exportação filtrada por Data de Emissão vs. Data de Autorização (Doc 1004: emissão 15/10, autorização 16/10)
+        exp_emi = export_deduplicated_xmls_zip(
+            ext_two["xmlEntries"], dt_inicio="2026-10-15", dt_fim="2026-10-15", date_field="issueDate"
+        )
+        exp_aut = export_deduplicated_xmls_zip(
+            ext_two["xmlEntries"], dt_inicio="2026-10-15", dt_fim="2026-10-15", date_field="authDate"
+        )
+        emi_docs = analyze_extracted_xmls(
+            extract_xml_containers([{"name": "emi.zip", "buffer": exp_emi["zipBytes"]}])["xmlEntries"]
+        )["documents"]
+        aut_docs = analyze_extracted_xmls(
+            extract_xml_containers([{"name": "aut.zip", "buffer": exp_aut["zipBytes"]}])["xmlEntries"]
+        )["documents"]
+        emi_nums = {d.get("number") for d in emi_docs}
+        aut_nums = {d.get("number") for d in aut_docs}
+        self.assertIn("1004", emi_nums)
+        self.assertNotIn("1004", aut_nums)
+
+        exp_aut_16 = export_deduplicated_xmls_zip(
+            ext_two["xmlEntries"], dt_inicio="2026-10-16", dt_fim="2026-10-16", date_field="authDate"
+        )
+        aut16_nums = {
+            d.get("number")
+            for d in analyze_extracted_xmls(
+                extract_xml_containers([{"name": "aut16.zip", "buffer": exp_aut_16["zipBytes"]}])["xmlEntries"]
+            )["documents"]
+        }
+        self.assertIn("1004", aut16_nums)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

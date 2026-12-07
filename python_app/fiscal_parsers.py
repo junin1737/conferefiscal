@@ -960,6 +960,169 @@ def analyze_extracted_xmls(xml_entries: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def export_deduplicated_xmls_zip(
+    xml_entries: List[Dict[str, Any]],
+    dt_inicio: Optional[str] = None,
+    dt_fim: Optional[str] = None,
+    date_field: str = "all",
+) -> Dict[str, Any]:
+    """
+    Gera um arquivo .zip contendo exatamente um exemplar de cada XML válido importado,
+    ignorando duplicados (tanto por conteúdo idêntico SHA-256 quanto por mesma chave de
+    acesso de 44 dígitos) e preservando integralmente os bytes originais de cada XML.
+
+    Parâmetros de filtro temporal:
+      - `date_field="issueDate"`: filtra pela Data de Emissão (`issueDate`) no período `[dt_inicio, dt_fim]`.
+      - `date_field="authDate"`: filtra pela Data de Autorização SEFAZ (`authDate`, com fallback para `issueDate`) no período `[dt_inicio, dt_fim]`.
+      - `date_field="all"` (ou sem datas): exporta todos os XMLs válidos sem filtrar por período.
+    """
+    seen_sha = set()
+    seen_doc_keys = set()
+    seen_event_keys = set()
+    seen_inut_keys = set()
+    used_zip_names = set()
+
+    unique_items: List[Tuple[str, bytes, Dict[str, Any]]] = []
+    duplicates_removed = 0
+    invalid_skipped = 0
+    outside_period_skipped = 0
+    nfe55_count = 0
+    nfce65_count = 0
+    events_count = 0
+    inut_count = 0
+
+    ini_iso = str(dt_inicio or "").strip()[:10]
+    fim_iso = str(dt_fim or "").strip()[:10]
+    apply_period = date_field in ("issueDate", "authDate") and bool(ini_iso or fim_iso)
+
+    def _in_period(parsed_doc: Dict[str, Any]) -> bool:
+        if not apply_period:
+            return True
+        if date_field == "authDate":
+            d_val = str(parsed_doc.get("authDate") or parsed_doc.get("issueDate") or "").strip()[:10]
+        else:
+            d_val = str(parsed_doc.get("issueDate") or parsed_doc.get("authDate") or "").strip()[:10]
+        if not d_val or len(d_val) != 10:
+            return False
+        if ini_iso and d_val < ini_iso:
+            return False
+        if fim_iso and d_val > fim_iso:
+            return False
+        return True
+
+    for entry in xml_entries or []:
+        raw_buf = entry.get("buffer")
+        if not isinstance(raw_buf, (bytes, bytearray)) or not raw_buf:
+            invalid_skipped += 1
+            continue
+        raw_bytes = bytes(raw_buf)
+        sha = entry.get("sha256") or hashlib.sha256(raw_bytes).hexdigest()
+
+        parsed = parse_single_xml_entry({**entry, "buffer": raw_bytes, "sha256": sha})
+        if not parsed.get("isValidXml") or parsed.get("recordKind") == "INVALIDO":
+            invalid_skipped += 1
+            continue
+
+        if sha in seen_sha:
+            duplicates_removed += 1
+            continue
+
+        kind = str(parsed.get("recordKind") or "DOCUMENTO_FISCAL")
+        access_key = str(parsed.get("accessKey") or "")
+
+        if kind in ("EVENTO_CANCELAMENTO", "EVENTO_OUTRO"):
+            ev_sig = (kind, access_key, str(parsed.get("protocol") or ""))
+            if access_key and ev_sig in seen_event_keys:
+                duplicates_removed += 1
+                continue
+            if not _in_period(parsed):
+                outside_period_skipped += 1
+                seen_sha.add(sha)
+                if access_key:
+                    seen_event_keys.add(ev_sig)
+                continue
+            if access_key:
+                seen_event_keys.add(ev_sig)
+            events_count += 1
+        elif kind == "INUTILIZACAO":
+            inut_sig = (
+                access_key,
+                str(parsed.get("model") or ""),
+                str(parsed.get("series") or ""),
+                str(parsed.get("number") or ""),
+            )
+            if inut_sig in seen_inut_keys:
+                duplicates_removed += 1
+                continue
+            if not _in_period(parsed):
+                outside_period_skipped += 1
+                seen_sha.add(sha)
+                seen_inut_keys.add(inut_sig)
+                continue
+            seen_inut_keys.add(inut_sig)
+            inut_count += 1
+        else:
+            if len(access_key) == 44 and access_key in seen_doc_keys:
+                duplicates_removed += 1
+                continue
+            if not _in_period(parsed):
+                outside_period_skipped += 1
+                seen_sha.add(sha)
+                if len(access_key) == 44:
+                    seen_doc_keys.add(access_key)
+                continue
+            if len(access_key) == 44:
+                seen_doc_keys.add(access_key)
+            if str(parsed.get("model") or "") == "55":
+                nfe55_count += 1
+            elif str(parsed.get("model") or "") == "65":
+                nfce65_count += 1
+
+        seen_sha.add(sha)
+
+        base_name = os.path.basename(str(entry.get("fileName") or entry.get("internalPath") or ""))
+        base_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", base_name).strip()
+        if not base_name:
+            base_name = f"{access_key or sha[:16]}.xml"
+        if not base_name.lower().endswith(".xml"):
+            base_name = f"{base_name}.xml"
+
+        final_name = base_name
+        if final_name.lower() in used_zip_names:
+            stem, ext = os.path.splitext(base_name)
+            suffix_idx = 2
+            while True:
+                cand = f"{stem}_{suffix_idx}{ext}"
+                if cand.lower() not in used_zip_names:
+                    final_name = cand
+                    break
+                suffix_idx += 1
+        used_zip_names.add(final_name.lower())
+        unique_items.append((final_name, raw_bytes, parsed))
+
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(out_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fname, raw_bytes, _ in unique_items:
+            zf.writestr(fname, raw_bytes)
+
+    return {
+        "zipBytes": out_buf.getvalue(),
+        "exportedCount": len(unique_items),
+        "totalInputCount": len(xml_entries or []),
+        "duplicatesRemovedCount": duplicates_removed,
+        "invalidSkippedCount": invalid_skipped,
+        "outsidePeriodSkippedCount": outside_period_skipped,
+        "nfe55Count": nfe55_count,
+        "nfce65Count": nfce65_count,
+        "eventsCount": events_count,
+        "inutCount": inut_count,
+        "dateField": date_field if apply_period else "all",
+        "dtInicio": ini_iso if apply_period else None,
+        "dtFim": fim_iso if apply_period else None,
+        "exportedFileNames": [fname for fname, _, _ in unique_items],
+    }
+
+
 def _decode_pdf_literal(raw: str) -> str:
     out_bytes = bytearray()
     i = 0
