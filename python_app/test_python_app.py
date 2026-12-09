@@ -484,6 +484,65 @@ class TestConfereFiscalPythonApp(unittest.TestCase):
         self.assertEqual(exp_ref["exportedCount"], 1)
         self.assertEqual(exp_ref["exportedFileNames"], ["35261012345678000199650010000010011000010015.xml"])
 
+    def test_10_validation_without_database_mode(self) -> None:
+        """Valida o modo 'Sem banco de dados' comparando somente XMLs × Relatório PDF."""
+        import tkinter as tk
+        from python_app.desktop_app import ConfereFiscalDesktopApp
+
+        zip_bytes = (self.examples_dir / "pacote_vendas_exemplo.zip").read_bytes()
+        ext_zip = extract_xml_containers([{"name": "pacote_vendas_exemplo.zip", "buffer": zip_bytes}])
+        ana = analyze_extracted_xmls(ext_zip["xmlEntries"])
+
+        pdf_bytes = (self.examples_dir / "relatorio_vendas_exemplo.pdf").read_bytes()
+        pdf_res = parse_sales_pdf_bytes(pdf_bytes, "relatorio_vendas_exemplo.pdf")
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = ConfereFiscalDesktopApp(root)
+            root.update_idletasks()
+
+            # Ativa modo sem banco
+            app.var_validation_mode.set("no_db")
+            app._on_validation_mode_changed()
+            root.update_idletasks()
+            self.assertFalse(app._use_database())
+            self.assertEqual(app.db_inputs_frame.winfo_manager(), "")
+
+            # Carrega XMLs e Relatório PDF e aplica período
+            app.xml_entries = ext_zip["xmlEntries"]
+            app.xml_documents = ana["documents"]
+            app.xml_summary = ana["summary"]
+            app.pdf_records = pdf_res["records"]
+            app.var_dt_inicio.set("01/10/2026")
+            app.var_dt_fim.set("31/10/2026")
+            app.apply_period_filter()
+            root.update_idletasks()
+
+            # Não deve consultar/popular dados do banco
+            self.assertEqual(app.last_db_audit_data, {})
+            self.assertEqual(app.kpi_bco_emi_val.cget("text"), "—")
+            self.assertNotEqual(app.kpi_xml_val.cget("text"), "R$ 0,00")
+            self.assertNotEqual(app.kpi_pdf_val.cget("text"), "R$ 0,00")
+
+            # Nenhuma divergência deve acusar "FALTA_BANCO" no modo sem banco
+            div_rows = app.audit_dashboard.get("divergenceMatrix") or []
+            self.assertTrue(all("FALTA_BANCO" not in (r.get("codigos") or []) for r in div_rows))
+            # D+1 deve ser detectado pelos próprios XMLs (nota 1004: emissão 15/10, autorização 16/10)
+            d1_nums = {str(d.get("nf_numero")) for d in (app.audit_dashboard.get("dPlus1Records") or [])}
+            self.assertIn("1004", d1_nums)
+            # Lista de notas da aba NFC-e (65) deve listar os XMLs do período
+            self.assertGreater(len(app.tree_docs_65.get_children()), 0)
+
+            # Alterna de volta para "Com banco" -> restaura campos do banco
+            app.var_validation_mode.set("with_db")
+            app._on_validation_mode_changed()
+            root.update_idletasks()
+            self.assertTrue(app._use_database())
+            self.assertEqual(app.db_inputs_frame.winfo_manager(), "pack")
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

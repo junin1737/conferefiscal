@@ -347,7 +347,11 @@ def build_audit_dashboard_report(
             "label": "Aguardando arquivos",
             "badge": "neutral",
             "difference": 0.0,
-            "detail": "Carregue o banco e os XMLs ou o relatório.",
+            "detail": (
+                "Carregue o banco e os XMLs ou o relatório."
+                if has_db
+                else "Carregue os XMLs e o relatório PDF para comparar."
+            ),
         }
 
     has_db = len(norm_db_docs) > 0
@@ -413,10 +417,42 @@ def build_audit_dashboard_report(
     }
 
     # Registros D+1 (Emissão != Autorização SEFAZ)
-    d_plus_1_records = [
-        d for d in norm_db_docs
-        if d["is_d_plus_1"] and (d["in_emissao_period"] or d["in_autorizacao_period"])
-    ]
+    if has_db:
+        d_plus_1_records = [
+            d for d in norm_db_docs
+            if d["is_d_plus_1"] and (d["in_emissao_period"] or d["in_autorizacao_period"])
+        ]
+    else:
+        d_plus_1_records = []
+        for x in valid_xml_docs:
+            if not x.get("isSaleDocument") or x.get("status") != "AUTORIZADO":
+                continue
+            dt_e = str(x.get("issueDate") or "")[:10]
+            dt_a = str(x.get("authDate") or dt_e)[:10]
+            if not dt_e or not dt_a or dt_e == dt_a:
+                continue
+            if not (_in_period(dt_e, dt_inicio, dt_fim) or _in_period(dt_a, dt_inicio, dt_fim)):
+                continue
+            k_x = re.sub(r"\D", "", str(x.get("accessKey") or ""))
+            d_plus_1_records.append(
+                {
+                    "id": x.get("id") or k_x,
+                    "nf_numero": _norm_num(x.get("number")),
+                    "nf_serie": str(x.get("series") or "1"),
+                    "nf_modelo": _norm_model(x.get("model"), k_x),
+                    "id_nfe": k_x,
+                    "dt_emissao": dt_e,
+                    "dt_autorizacao": dt_a,
+                    "data_hora_sefaz": str(x.get("authDateTime") or dt_a),
+                    "status": "AUTORIZADO",
+                    "status_codigo": "100",
+                    "status_des": str(x.get("statusDescription") or "Autorizado o uso da NF-e"),
+                    "valor": round(float(x.get("totalValue") or 0.0), 2),
+                    "is_d_plus_1": True,
+                    "in_emissao_period": _in_period(dt_e, dt_inicio, dt_fim),
+                    "in_autorizacao_period": _in_period(dt_a, dt_inicio, dt_fim),
+                }
+            )
 
     # =========================================================================
     # 2. AGRUPAMENTOS FISCAIS POR MODELO (CFOP e NCM)

@@ -282,6 +282,7 @@ class ConfereFiscalDesktopApp:
             if os.path.exists(DEFAULT_CLIPP_FDB_PATH)
             else str(ROOT_DIR / "exemplos" / "demo_fb50.fdb")
         )
+        self.var_validation_mode = tk.StringVar(value="with_db")  # with_db | no_db
         self.var_db_host = tk.StringVar(value="127.0.0.1")
         self.var_db_port = tk.StringVar(value="3050")
         self.var_db_path = tk.StringVar(value=default_fdb)
@@ -523,17 +524,40 @@ class ConfereFiscalDesktopApp:
         tk.Label(title_box, text="Confira suas vendas: banco × XML × relatório", bg=PALETTE["sb_bg"],
                  fg="#94a3b8", font=("Segoe UI", 8)).pack(anchor="w")
 
-        # ---------------- 1. BANCO DO CLIPP ----------------
-        c1, self.lbl_step1_badge = self._build_sidebar_card("1", "Banco de dados do Clipp")
-        self._sb_label(c1, "Arquivo do banco (.FDB):").pack(anchor="w", pady=(0, 2))
-        r_f = tk.Frame(c1, bg=PALETTE["sb_card"])
+        # ---------------- 1. MODO E BANCO DO CLIPP ----------------
+        c1, self.lbl_step1_badge = self._build_sidebar_card("1", "Validação e banco")
+        mode_row = tk.Frame(c1, bg=PALETTE["sb_card"])
+        mode_row.pack(fill="x", pady=(0, 4))
+        for txt_m, val_m in (
+            ("Com banco (Banco × XML × PDF)", "with_db"),
+            ("Sem banco (Somente XML × PDF)", "no_db"),
+        ):
+            tk.Radiobutton(
+                mode_row,
+                text=txt_m,
+                variable=self.var_validation_mode,
+                value=val_m,
+                bg=PALETTE["sb_card"],
+                fg="#f8fafc",
+                selectcolor=PALETTE["sb_input_bg"],
+                activebackground=PALETTE["sb_card"],
+                activeforeground="#38bdf8",
+                font=("Segoe UI", 8, "bold"),
+                command=self._on_validation_mode_changed,
+            ).pack(anchor="w")
+
+        self.db_inputs_frame = tk.Frame(c1, bg=PALETTE["sb_card"])
+        self.db_inputs_frame.pack(fill="x")
+
+        self._sb_label(self.db_inputs_frame, "Arquivo do banco (.FDB):").pack(anchor="w", pady=(2, 2))
+        r_f = tk.Frame(self.db_inputs_frame, bg=PALETTE["sb_card"])
         r_f.pack(fill="x", pady=1)
         self._create_sidebar_entry(r_f, self.var_db_path, width=25).pack(side="left", fill="x", expand=True, padx=(0, 5))
         ModernButton(r_f, text="Procurar", command=self.browse_sidebar_fdb, bg="#334155", hover_bg="#475569",
                      pady=3, padx=8, font=("Segoe UI", 8, "bold")).pack(side="right")
 
         # Opções avançadas (servidor / usuário / senha) ficam escondidas por padrão
-        self.adv_db_frame = tk.Frame(c1, bg=PALETTE["sb_card"])
+        self.adv_db_frame = tk.Frame(self.db_inputs_frame, bg=PALETTE["sb_card"])
         r_hp = tk.Frame(self.adv_db_frame, bg=PALETTE["sb_card"])
         r_hp.pack(fill="x", pady=2)
         tk.Label(r_hp, text="Servidor:", bg=PALETTE["sb_card"], fg=PALETTE["sb_muted"], font=("Segoe UI", 8), width=8, anchor="w").pack(side="left")
@@ -547,12 +571,12 @@ class ConfereFiscalDesktopApp:
         tk.Label(r_up, text="Senha:", bg=PALETTE["sb_card"], fg=PALETTE["sb_muted"], font=("Segoe UI", 8)).pack(side="left")
         self._create_sidebar_entry(r_up, self.var_db_pass, width=9, show="*").pack(side="left", padx=(4, 0))
 
-        self.lbl_adv_toggle = tk.Label(c1, text="▸ Opções avançadas", bg=PALETTE["sb_card"], fg="#64748b",
+        self.lbl_adv_toggle = tk.Label(self.db_inputs_frame, text="▸ Opções avançadas", bg=PALETTE["sb_card"], fg="#64748b",
                                        font=("Segoe UI", 8, "underline"), cursor="hand2")
         self.lbl_adv_toggle.pack(anchor="w", pady=(3, 0))
         self.lbl_adv_toggle.bind("<Button-1>", lambda _e: self._toggle_advanced_db())
 
-        self.btn_read_db = ModernButton(c1, text="Ler banco de dados", command=self.connect_and_sync_clipp_database,
+        self.btn_read_db = ModernButton(self.db_inputs_frame, text="Ler banco de dados", command=self.connect_and_sync_clipp_database,
                                         bg="#1e293b", hover_bg="#334155", fg="#38bdf8", pady=5)
         self.btn_read_db.pack(fill="x", pady=(5, 3))
         self.lbl_sidebar_db_status = self._sb_label(c1, "Escolha o arquivo e clique em 'Ler banco de dados'.")
@@ -649,6 +673,36 @@ class ConfereFiscalDesktopApp:
         )
         self.btn_export_unique_xmls.pack(fill="x")
 
+
+    def _use_database(self) -> bool:
+        return self.var_validation_mode.get() != "no_db"
+
+    def _on_validation_mode_changed(self) -> None:
+        if self._use_database():
+            if self.db_inputs_frame.winfo_manager() != "pack":
+                self.db_inputs_frame.pack(fill="x", before=self.lbl_sidebar_db_status)
+            self.lbl_step1_badge.configure(text="", bg=PALETTE["sb_card"], padx=0)
+            self.lbl_sidebar_db_status.configure(
+                text="Escolha o arquivo e clique em 'Ler banco de dados'.",
+                fg=PALETTE["sb_muted"],
+            )
+            self.tree_triple.heading("difBcoXml", text="Diferença banco × XML")
+            self.lbl_triple_title.configure(text="Totais por tipo de nota: banco do Clipp × XMLs × relatório PDF")
+        else:
+            if self.db_inputs_frame.winfo_manager() == "pack":
+                self.db_inputs_frame.pack_forget()
+            self.lbl_step1_badge.configure(text="SEM BANCO", bg="#1e3a8a", fg="#93c5fd", padx=5)
+            self.lbl_sidebar_db_status.configure(
+                text="✓ Modo sem banco ativo: comparando apenas XMLs × relatório PDF.",
+                fg="#38bdf8",
+            )
+            self.tree_triple.heading("difBcoXml", text="Diferença XML × PDF")
+            self.lbl_triple_title.configure(text="Totais por tipo de nota: XMLs × relatório PDF (sem banco de dados)")
+
+        if self.period_filter_applied:
+            self.refresh_all_views()
+        else:
+            self._reset_views_to_zero()
 
     def _toggle_advanced_db(self) -> None:
         if self.adv_db_frame.winfo_ismapped():
@@ -808,13 +862,14 @@ class ConfereFiscalDesktopApp:
         tc_outer, tc_inner = self._create_surface_card(parent, padx=12, pady=10)
         tc_outer.pack(fill="x", pady=(0, 10))
 
-        tk.Label(
+        self.lbl_triple_title = tk.Label(
             tc_inner,
             text="Totais por tipo de nota: banco do Clipp × XMLs × relatório PDF",
             bg=PALETTE["card_bg"],
             fg=PALETTE["text_primary"],
             font=("Segoe UI", 10, "bold"),
-        ).pack(anchor="w", pady=(0, 8))
+        )
+        self.lbl_triple_title.pack(anchor="w", pady=(0, 8))
 
         cols_tc = ("label", "qtdBco", "totBco", "qtdXml", "totXml", "qtdPdf", "totPdf", "difBcoXml", "status")
         self.tree_triple = ttk.Treeview(tc_inner, columns=cols_tc, show="headings", height=4, style="Executive.Treeview")
@@ -1388,9 +1443,9 @@ class ConfereFiscalDesktopApp:
         self.applied_dt_inicio_iso = dt_ini
         self.applied_dt_fim_iso = dt_fim
 
-        # Recarrega o período no Firebird. O leitor antigo ignorava as tabelas desta base e gravava zero.
+        # Recarrega o período no Firebird apenas quando o modo 'Com banco' estiver ativo.
         fdb_path = self.var_db_path.get().strip()
-        if fdb_path and os.path.exists(fdb_path):
+        if self._use_database() and fdb_path and os.path.exists(fdb_path):
             ods = inspect_fdb_ods_header(fdb_path)
             if ods and ods.get("validHeader") and not ods.get("isDemoFile"):
                 self.lbl_sidebar_db_status.config(text="Lendo o banco de dados...", fg="#38bdf8")
@@ -1753,21 +1808,27 @@ class ConfereFiscalDesktopApp:
         dt_ini = self.applied_dt_inicio_iso
         dt_fim = self.applied_dt_fim_iso
         date_field = self.var_date_base.get() or "issueDate"
+        use_db = self._use_database()
 
-        db_audit_data = self.db.query_clipp_audit_dataset(
-            dt_inicio=dt_ini,
-            dt_fim=dt_fim,
-            date_field=date_field,
-        )
-        self.last_db_audit_data = db_audit_data
-        fb_records = self.db.query_mapped_sales(limit=50000, dt_inicio=dt_ini, dt_fim=dt_fim)["records"]
+        if use_db:
+            db_audit_data = self.db.query_clipp_audit_dataset(
+                dt_inicio=dt_ini,
+                dt_fim=dt_fim,
+                date_field=date_field,
+            )
+            self.last_db_audit_data = db_audit_data
+            fb_records = self.db.query_mapped_sales(limit=50000, dt_inicio=dt_ini, dt_fim=dt_fim)["records"]
+        else:
+            db_audit_data = {}
+            self.last_db_audit_data = {}
+            fb_records = []
 
         opts = {
             "dateField": date_field,
             "startDate": dt_ini,
             "endDate": dt_fim,
             "comparePayment": True,
-            "firebirdEnabled": True,
+            "firebirdEnabled": use_db,
         }
 
         self.reconciliation_result = run_reconciliation(
@@ -1776,13 +1837,15 @@ class ConfereFiscalDesktopApp:
             firebird_records=fb_records,
             options=opts,
             manual_decisions=self.manual_decisions,
-            db_audit_data=db_audit_data,
+            db_audit_data=db_audit_data if use_db else None,
         )
         self.audit_dashboard = self.reconciliation_result["auditDashboard"]
 
         per_txt = f"{_fmt_date_br(dt_ini)} a {_fmt_date_br(dt_fim)}"
         base_txt = "data de autorização" if date_field == "authDate" else "data de emissão"
         fontes = []
+        if not use_db:
+            fontes.append("modo sem banco")
         fontes.append(f"{len(self.xml_documents)} XMLs" if self.xml_documents else "sem XMLs")
         fontes.append(f"relatório com {len(self.pdf_records)} notas" if self.pdf_records else "sem relatório PDF")
         self.lbl_top_workflow_badge.configure(text=f"PERÍODO {per_txt}", bg="#dcfce7", fg="#166534")
@@ -1801,13 +1864,22 @@ class ConfereFiscalDesktopApp:
         k = self.audit_dashboard["kpiCards"]
         bat = k["statusBatimento"]
 
-        self.kpi_bco_emi_val.config(text=_fmt_brl(k["totalBancoEmissao"]))
-        self.kpi_bco_emi_sub.config(text=f"{k['qtdBancoEmissao']} notas")
+        if self._use_database():
+            self.kpi_bco_emi_val.config(text=_fmt_brl(k["totalBancoEmissao"]))
+            self.kpi_bco_emi_sub.config(text=f"{k['qtdBancoEmissao']} notas")
 
-        self.kpi_bco_aut_val.config(text=_fmt_brl(k["totalBancoAutorizacao"]))
-        self.kpi_bco_aut_sub.config(
-            text=f"{k['qtdBancoAutorizacao']} notas  •  {k['qtdDPlus1']} em outro dia"
-        )
+            self.kpi_bco_aut_val.config(text=_fmt_brl(k["totalBancoAutorizacao"]))
+            self.kpi_bco_aut_sub.config(
+                text=f"{k['qtdBancoAutorizacao']} notas  •  {k['qtdDPlus1']} em outro dia"
+            )
+        else:
+            self.kpi_bco_emi_val.config(text="—")
+            self.kpi_bco_emi_sub.config(text="Modo sem banco")
+
+            self.kpi_bco_aut_val.config(text="—")
+            self.kpi_bco_aut_sub.config(
+                text=f"Modo sem banco  •  {k['qtdDPlus1']} em outro dia" if k["qtdDPlus1"] else "Modo sem banco"
+            )
 
         self.kpi_xml_val.config(text=_fmt_brl(k["totalXmlImportados"]))
         self.kpi_xml_sub.config(text=f"{k['qtdXmlImportados']} notas autorizadas")
@@ -1826,12 +1898,21 @@ class ConfereFiscalDesktopApp:
         for i in self.tree_triple.get_children():
             self.tree_triple.delete(i)
         tc = self.audit_dashboard["tripleComparison"]
+        use_db = self._use_database()
         for idx, key in enumerate(("ALL", "55", "65")):
             r = tc.get(key)
             if not r:
                 continue
-            dif_bx = r.get("diffBancoVsXml")
-            dif_bx_str = _fmt_brl(dif_bx) if (dif_bx is not None and self.xml_documents) else "—"
+            if use_db:
+                qtd_bco = r["qtdBancoAutorizacao"] if self.var_date_base.get() == "authDate" else r["qtdBancoEmissao"]
+                tot_bco = _fmt_brl(r["totalBancoAutorizacao"] if self.var_date_base.get() == "authDate" else r["totalBancoEmissao"])
+                dif_val = r.get("diffBancoVsXml")
+                dif_str = _fmt_brl(dif_val) if (dif_val is not None and self.xml_documents) else "—"
+            else:
+                qtd_bco = "—"
+                tot_bco = "—"
+                dif_val = r.get("diffXmlVsPdf")
+                dif_str = _fmt_brl(dif_val) if (dif_val is not None and self.xml_documents and self.pdf_records) else "—"
             badge = (r.get("batimento") or {}).get("badge", "")
             tag = "bold" if key == "ALL" else ("ok" if badge == "success" else ("err" if badge == "danger" else ("even" if idx % 2 == 0 else "odd")))
             self.tree_triple.insert(
@@ -1839,13 +1920,13 @@ class ConfereFiscalDesktopApp:
                 "end",
                 values=(
                     {"ALL": "Total (NF-e + NFC-e)", "55": "NF-e (modelo 55)", "65": "NFC-e (modelo 65)"}.get(key, r["label"]),
-                    r["qtdBancoAutorizacao"] if self.var_date_base.get() == "authDate" else r["qtdBancoEmissao"],
-                    _fmt_brl(r["totalBancoAutorizacao"] if self.var_date_base.get() == "authDate" else r["totalBancoEmissao"]),
+                    qtd_bco,
+                    tot_bco,
                     r["qtdXml"],
                     _fmt_brl(r["totalXml"]),
                     r["qtdPdf"],
                     _fmt_brl(r["totalPdf"]),
-                    dif_bx_str,
+                    dif_str,
                     r["batimento"]["label"],
                 ),
                 tags=(tag,),
@@ -1921,13 +2002,23 @@ class ConfereFiscalDesktopApp:
         tree_docs = self.tree_docs_55 if model_code == "55" else self.tree_docs_65
         search_q = (self.var_search_55.get() if model_code == "55" else self.var_search_65.get()).strip().lower()
 
-        lbl_w.config(
-            text=(
-                f"Banco: {tc_m.get('qtdBancoEmissao', 0)} notas ({_fmt_brl(tc_m.get('totalBancoEmissao', 0.0))})     "
-                f"XML: {tc_m.get('qtdXml', 0)} notas ({_fmt_brl(tc_m.get('totalXml', 0.0))})     "
-                f"Resultado: {(tc_m.get('batimento') or {}).get('label', '')}"
+        use_db = self._use_database()
+        if use_db:
+            lbl_w.config(
+                text=(
+                    f"Banco: {tc_m.get('qtdBancoEmissao', 0)} notas ({_fmt_brl(tc_m.get('totalBancoEmissao', 0.0))})     "
+                    f"XML: {tc_m.get('qtdXml', 0)} notas ({_fmt_brl(tc_m.get('totalXml', 0.0))})     "
+                    f"Resultado: {(tc_m.get('batimento') or {}).get('label', '')}"
+                )
             )
-        )
+        else:
+            lbl_w.config(
+                text=(
+                    f"XML: {tc_m.get('qtdXml', 0)} notas ({_fmt_brl(tc_m.get('totalXml', 0.0))})     "
+                    f"Relatório PDF: {tc_m.get('qtdPdf', 0)} notas ({_fmt_brl(tc_m.get('totalPdf', 0.0))})     "
+                    f"Resultado: {(tc_m.get('batimento') or {}).get('label', '')}"
+                )
+            )
 
         # Popula Tabela Dinâmica CFOP
         for i in tree_cfop.get_children():
@@ -1935,23 +2026,28 @@ class ConfereFiscalDesktopApp:
         for idx, c in enumerate(fg_m.get("cfop") or []):
             cfop_code = str(c["cfop"])
             desc_cfop = CFOP_DESCRIPTIONS.get(cfop_code, "Operação Fiscal de Saída / Venda")
-            tag = "ok" if c["status"] == "Bateu" else ("err" if self.xml_documents else ("even" if idx % 2 == 0 else "odd"))
+            if use_db:
+                tag = "ok" if c["status"] == "Bateu" else ("err" if self.xml_documents else ("even" if idx % 2 == 0 else "odd"))
+                st_cfop = c["status"] if self.xml_documents else "Aguardando XML"
+            else:
+                tag = "even" if idx % 2 == 0 else "odd"
+                st_cfop = "Somente XML"
             tree_cfop.insert(
                 "",
                 "end",
                 values=(
                     cfop_code,
                     desc_cfop,
-                    c["qtdNotasBanco"],
-                    _fmt_brl(c["baseCalculoBanco"]),
-                    _fmt_brl(c["valorIcmsBanco"]),
-                    _fmt_brl(c["valorContabilBanco"]),
+                    c["qtdNotasBanco"] if use_db else "—",
+                    _fmt_brl(c["baseCalculoBanco"]) if use_db else "—",
+                    _fmt_brl(c["valorIcmsBanco"]) if use_db else "—",
+                    _fmt_brl(c["valorContabilBanco"]) if use_db else "—",
                     c["qtdNotasXml"],
                     _fmt_brl(c["baseCalculoXml"]),
                     _fmt_brl(c["valorIcmsXml"]),
                     _fmt_brl(c["valorContabilXml"]),
-                    _fmt_brl(c["difValorContabil"]),
-                    c["status"] if self.xml_documents else "Aguardando XML",
+                    _fmt_brl(c["difValorContabil"]) if use_db else "—",
+                    st_cfop,
                 ),
                 tags=(tag,),
             )
@@ -1960,21 +2056,26 @@ class ConfereFiscalDesktopApp:
         for i in tree_ncm.get_children():
             tree_ncm.delete(i)
         for idx, n in enumerate((fg_m.get("ncm") or [])[:400]):
-            tag = "ok" if n["status"] == "Bateu" else ("err" if self.xml_documents else ("even" if idx % 2 == 0 else "odd"))
+            if use_db:
+                tag = "ok" if n["status"] == "Bateu" else ("err" if self.xml_documents else ("even" if idx % 2 == 0 else "odd"))
+                st_ncm = n["status"] if self.xml_documents else "Aguardando XML"
+            else:
+                tag = "even" if idx % 2 == 0 else "odd"
+                st_ncm = "Somente XML"
             tree_ncm.insert(
                 "",
                 "end",
                 values=(
                     n["ncm"],
                     n["descricao"],
-                    n["qtdItensBanco"],
-                    _fmt_brl(n["baseCalculoBanco"]),
-                    _fmt_brl(n["valorContabilBanco"]),
+                    n["qtdItensBanco"] if use_db else "—",
+                    _fmt_brl(n["baseCalculoBanco"]) if use_db else "—",
+                    _fmt_brl(n["valorContabilBanco"]) if use_db else "—",
                     n["qtdItensXml"],
                     _fmt_brl(n["baseCalculoXml"]),
                     _fmt_brl(n["valorContabilXml"]),
-                    _fmt_brl(n["difValorContabil"]),
-                    n["status"] if self.xml_documents else "Aguardando XML",
+                    _fmt_brl(n["difValorContabil"]) if use_db else "—",
+                    st_ncm,
                 ),
                 tags=(tag,),
             )
@@ -1991,44 +2092,113 @@ class ConfereFiscalDesktopApp:
         # Popula Relação de Notas do Modelo
         for i in tree_docs.get_children():
             tree_docs.delete(i)
-        docs_raw = [
-            r for r in (db_audit_data.get("records") or [])
-            if str(r.get("nf_modelo")) == model_code
-            and str(r.get("status_codigo")) == "100"
-            and r.get("in_active_period", True)
-        ]
-        for idx, d in enumerate(docs_raw):
-            num_str = str(d.get("nf_numero") or "")
-            key_str = str(d.get("id_nfe") or "")
-            if search_q and search_q not in num_str.lower() and search_q not in key_str.lower():
-                continue
-            if not self.xml_documents:
-                st_conc = "XMLs não importados"
-                tag = "even" if idx % 2 == 0 else "odd"
-            elif (key_str and key_str in xml_keys_mod) or (num_str and num_str in xml_nums_mod):
-                st_conc = "✓ Sim"
-                tag = "ok"
-            else:
-                st_conc = "⚠ Falta o XML"
-                tag = "err"
 
-            tree_docs.insert(
-                "",
-                "end",
-                values=(
-                    num_str or "—",
-                    d.get("nf_serie", "1"),
-                    key_str or "—",
-                    _fmt_date_br(d.get("dt_emissao")),
-                    _fmt_datetime_br(d.get("data_hora_sefaz")),
-                    d.get("cfop", "5102"),
-                    _fmt_brl(d.get("base_icms")),
-                    _fmt_brl(d.get("valor_icms")),
-                    _fmt_brl(d.get("valor_total") or d.get("valor")),
-                    st_conc,
-                ),
-                tags=(tag,),
-            )
+        if use_db:
+            docs_raw = [
+                r for r in (db_audit_data.get("records") or [])
+                if str(r.get("nf_modelo")) == model_code
+                and str(r.get("status_codigo")) == "100"
+                and r.get("in_active_period", True)
+            ]
+            for idx, d in enumerate(docs_raw):
+                num_str = str(d.get("nf_numero") or "")
+                key_str = str(d.get("id_nfe") or "")
+                if search_q and search_q not in num_str.lower() and search_q not in key_str.lower():
+                    continue
+                if not self.xml_documents:
+                    st_conc = "XMLs não importados"
+                    tag = "even" if idx % 2 == 0 else "odd"
+                elif (key_str and key_str in xml_keys_mod) or (num_str and num_str in xml_nums_mod):
+                    st_conc = "✓ Sim"
+                    tag = "ok"
+                else:
+                    st_conc = "⚠ Falta o XML"
+                    tag = "err"
+
+                tree_docs.insert(
+                    "",
+                    "end",
+                    values=(
+                        num_str or "—",
+                        d.get("nf_serie", "1"),
+                        key_str or "—",
+                        _fmt_date_br(d.get("dt_emissao")),
+                        _fmt_datetime_br(d.get("data_hora_sefaz")),
+                        d.get("cfop", "5102"),
+                        _fmt_brl(d.get("base_icms")),
+                        _fmt_brl(d.get("valor_icms")),
+                        _fmt_brl(d.get("valor_total") or d.get("valor")),
+                        st_conc,
+                    ),
+                    tags=(tag,),
+                )
+        else:
+            # Modo sem banco: lista os XMLs autorizados no período e confronta com o relatório PDF
+            dt_ini = self.applied_dt_inicio_iso or ""
+            dt_fim = self.applied_dt_fim_iso or ""
+            date_field = self.var_date_base.get() or "issueDate"
+            pdf_keys_mod = set()
+            pdf_nums_mod = set()
+            for pr in self.pdf_records or []:
+                if str(pr.get("status") or "AUTORIZADO").upper() != "AUTORIZADO":
+                    continue
+                k_p = re.sub(r"\D", "", str(pr.get("accessKey") or ""))
+                m_p = str(pr.get("model") or (k_p[20:22] if len(k_p) == 44 else model_code)).strip()
+                if m_p != model_code:
+                    continue
+                if len(k_p) == 44:
+                    pdf_keys_mod.add(k_p)
+                n_p = re.sub(r"\D", "", str(pr.get("number") or ""))
+                if n_p:
+                    pdf_nums_mod.add(str(int(n_p)))
+
+            xml_docs_mod = []
+            for x in self.xml_documents:
+                if x.get("isDuplicate") or not x.get("isSaleDocument") or x.get("status") != "AUTORIZADO":
+                    continue
+                k_x = re.sub(r"\D", "", str(x.get("accessKey") or ""))
+                m_x = str(x.get("model") or (k_x[20:22] if len(k_x) == 44 else "")).strip()
+                if m_x != model_code:
+                    continue
+                d_ref = str(x.get("authDate") or x.get("issueDate") or "")[:10] if date_field == "authDate" else str(x.get("issueDate") or x.get("authDate") or "")[:10]
+                if dt_ini and d_ref and d_ref < dt_ini:
+                    continue
+                if dt_fim and d_ref and d_ref > dt_fim:
+                    continue
+                xml_docs_mod.append(x)
+
+            for idx, x in enumerate(xml_docs_mod):
+                num_str = str(int(re.sub(r"\D", "", str(x.get("number") or "0")) or 0)) if x.get("number") else ""
+                key_str = re.sub(r"\D", "", str(x.get("accessKey") or ""))
+                if search_q and search_q not in num_str.lower() and search_q not in key_str.lower():
+                    continue
+                if not self.pdf_records:
+                    st_conc = "Relatório não importado"
+                    tag = "even" if idx % 2 == 0 else "odd"
+                elif (key_str and key_str in pdf_keys_mod) or (num_str and num_str in pdf_nums_mod):
+                    st_conc = "✓ No relatório"
+                    tag = "ok"
+                else:
+                    st_conc = "⚠ Fora do relatório"
+                    tag = "err"
+                first_cfop = (x.get("items") or [{}])[0].get("cfop", "5102") if x.get("items") else "5102"
+                tree_docs.insert(
+                    "",
+                    "end",
+                    values=(
+                        num_str or "—",
+                        str(x.get("series") or "1"),
+                        key_str or "—",
+                        _fmt_date_br(x.get("issueDate")),
+                        _fmt_datetime_br(x.get("authDateTime") or x.get("authDate")),
+                        first_cfop,
+                        _fmt_brl(x.get("bcIcmsValue")),
+                        _fmt_brl(x.get("icmsValue")),
+                        _fmt_brl(x.get("totalValue")),
+                        st_conc,
+                    ),
+                    tags=(tag,),
+                )
 
     def _populate_events_tree(self) -> None:
         for i in self.tree_events.get_children():
@@ -2208,7 +2378,7 @@ class ConfereFiscalDesktopApp:
             "executedAt": (self.reconciliation_result or {}).get("executedAt", ""),
             "xmlFiles": self.loaded_archive_names or (["Lote XML Importado"] if self.xml_documents else ["Nenhum"]),
             "pdfFile": self.pdf_last_name or "Nenhum",
-            "firebirdDb": self.var_db_path.get(),
+            "firebirdDb": self.var_db_path.get() if self._use_database() else "Desativado (Modo sem banco — XML × Relatório PDF)",
             "dateField": "Data de autorização (SEFAZ)" if self.var_date_base.get() == "authDate" else "Data de emissão",
             "period": f"{self.var_dt_inicio.get() or 'Início'} a {self.var_dt_fim.get() or 'Fim'}",
         }
@@ -2255,8 +2425,11 @@ class ConfereFiscalDesktopApp:
     def _export_meta(self) -> List[str]:
         base = "data de autorização" if self.var_date_base.get() == "authDate" else "data de emissão"
         linhas = [f"Período: {self.var_dt_inicio.get()} até {self.var_dt_fim.get()}  (comparando pela {base})"]
-        if self.var_db_path.get():
-            linhas.append(f"Banco: {self.var_db_path.get()}")
+        if self._use_database():
+            if self.var_db_path.get():
+                linhas.append(f"Banco: {self.var_db_path.get()}")
+        else:
+            linhas.append("Modo: Sem banco de dados (somente XMLs × relatório PDF)")
         if self.loaded_archive_names:
             linhas.append(f"XMLs: {', '.join(self.loaded_archive_names)}")
         if self.pdf_last_name:
@@ -2412,11 +2585,18 @@ class ConfereFiscalDesktopApp:
                 padx=22,
             ).pack(anchor="w", pady=(0, 8))
 
-        has_db_or_pdf = bool((self.last_db_audit_data and (self.last_db_audit_data.get("rowsByEmissao") or self.last_db_audit_data.get("rowsByAutorizacao"))) or self.pdf_records)
+        use_db = self._use_database()
+        has_db_ref = bool(use_db and self.last_db_audit_data and (self.last_db_audit_data.get("rowsByEmissao") or self.last_db_audit_data.get("rowsByAutorizacao")))
+        has_db_or_pdf = bool(has_db_ref or self.pdf_records)
+        ref_lbl_txt = (
+            "Exportar somente notas que constam no banco / relatório do período (1 de cada, autorizadas)"
+            if use_db
+            else "Exportar somente notas que constam no relatório PDF do período (1 de cada, autorizadas)"
+        )
         var_match_ref = tk.BooleanVar(value=has_db_or_pdf and periodo_valido)
         chk_ref = tk.Checkbutton(
             card_inner,
-            text="Exportar somente notas que constam no banco / relatório do período (1 de cada, autorizadas)",
+            text=ref_lbl_txt,
             variable=var_match_ref,
             state="normal" if (has_db_or_pdf and periodo_valido) else "disabled",
             bg=PALETTE["card_bg"],
@@ -2430,7 +2610,11 @@ class ConfereFiscalDesktopApp:
         chk_ref.pack(anchor="w", pady=(4, 2))
         tk.Label(
             card_inner,
-            text="Ignora XMLs sem protocolo SEFAZ e notas fora do banco/relatório, priorizando a chave exata de 44 dígitos.",
+            text=(
+                "Ignora XMLs sem protocolo SEFAZ e notas fora do banco/relatório, priorizando a chave exata de 44 dígitos."
+                if use_db
+                else "Ignora XMLs sem protocolo SEFAZ e notas fora do relatório PDF, priorizando a chave exata de 44 dígitos."
+            ),
             bg=PALETTE["card_bg"],
             fg=PALETTE["text_muted"],
             font=("Segoe UI", 8),
@@ -2440,25 +2624,25 @@ class ConfereFiscalDesktopApp:
         ).pack(anchor="w")
 
         def _collect_reference_filters(chosen_mode: str) -> Tuple[Optional[set], Optional[set], int]:
-            """Coleta as chaves de 44 dígitos e pares (modelo, número) presentes no banco e/ou relatório PDF."""
+            """Coleta as chaves de 44 dígitos e pares (modelo, número) presentes no banco (se ativo) e/ou relatório PDF."""
             if not var_match_ref.get() or chosen_mode == "all" or not periodo_valido:
                 return None, None, 0
 
             allowed_keys = set()
             allowed_mn = set()
-            db_data = self.last_db_audit_data or {}
-
-            db_rows = db_data.get("rowsByAutorizacao" if chosen_mode == "authDate" else "rowsByEmissao") or []
-            for r in db_rows:
-                if str(r.get("STATUS") or "100") not in ("100", "150", "A"):
-                    continue
-                k44 = re.sub(r"\D", "", str(r.get("ID_NFE") or ""))
-                if len(k44) == 44:
-                    allowed_keys.add(k44)
-                mod = str(r.get("NF_MODELO") or "").strip()
-                num = re.sub(r"\D", "", str(r.get("NF_NUMERO") or ""))
-                if mod and num:
-                    allowed_mn.add((mod, str(int(num))))
+            if use_db:
+                db_data = self.last_db_audit_data or {}
+                db_rows = db_data.get("rowsByAutorizacao" if chosen_mode == "authDate" else "rowsByEmissao") or []
+                for r in db_rows:
+                    if str(r.get("STATUS") or "100") not in ("100", "150", "A"):
+                        continue
+                    k44 = re.sub(r"\D", "", str(r.get("ID_NFE") or ""))
+                    if len(k44) == 44:
+                        allowed_keys.add(k44)
+                    mod = str(r.get("NF_MODELO") or "").strip()
+                    num = re.sub(r"\D", "", str(r.get("NF_NUMERO") or ""))
+                    if mod and num:
+                        allowed_mn.add((mod, str(int(num))))
 
             for pr in self.pdf_records or []:
                 st_p = str(pr.get("status") or "AUTORIZADO").upper()
