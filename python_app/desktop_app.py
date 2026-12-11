@@ -30,6 +30,16 @@ from python_app.reconciliation_engine import (
     generate_pdf_export_bytes,
 )
 from python_app.grid_export import build_xlsx, build_pdf
+from python_app.tax_spreadsheet import (
+    MATCH_CONDITION_FIELDS,
+    TARGET_TAX_FIELDS,
+    apply_tax_updates_to_firebird,
+    build_sql_script_text,
+    load_clipp_estoque_snapshot,
+    parse_tax_spreadsheet_bytes,
+    simulate_tax_updates,
+    suggest_column_mappings,
+)
 from python_app.version_manager import (
     get_installed_version_info,
     check_published_version,
@@ -273,6 +283,19 @@ class ConfereFiscalDesktopApp:
         self.audit_dashboard: Optional[Dict[str, Any]] = None
         self.last_db_audit_data: Dict[str, Any] = {}
         self.manual_decisions: Dict[str, Dict[str, Any]] = {}
+
+        # Estado da aba "Tributação (Planilha)"
+        self.tax_sheet_data: Optional[Dict[str, Any]] = None
+        self.tax_estoque_snapshot: Optional[Dict[str, Any]] = None
+        self.tax_last_simulation: Optional[Dict[str, Any]] = None
+        self.tax_mapping_vars: Dict[str, tk.StringVar] = {}
+        self.var_tax_match_field = tk.StringVar(value=MATCH_CONDITION_FIELDS[0]["label"])
+        self.var_tax_match_col = tk.StringVar(value="")
+        self.var_tax_sec_field = tk.StringVar(value="(Nenhuma)")
+        self.var_tax_sec_col = tk.StringVar(value="")
+        self.var_tax_only_empty = tk.BooleanVar(value=False)
+        self.var_tax_backup = tk.BooleanVar(value=True)
+        self.var_tax_search = tk.StringVar(value="")
 
         desktop_dir = Path.home() / "Desktop"
         self.last_browse_dir: str = str(desktop_dir if desktop_dir.exists() else Path.home())
@@ -797,6 +820,7 @@ class ConfereFiscalDesktopApp:
             ("nfe55", "NF-e (modelo 55)"),
             ("nfce65", "NFC-e (modelo 65)"),
             ("events", "Canceladas e inutilizadas"),
+            ("tax_sheet", "Tributação (Planilha)"),
         ]
 
         for key, label in tabs_spec:
@@ -834,6 +858,7 @@ class ConfereFiscalDesktopApp:
         self._build_tab_model(self.tab_frames["nfce65"], "65", "NFC-e Modelo 65")
         self._build_tab_events(self.tab_frames["events"])
         self._build_tab_divergences(self.tab_frames["divergences"])
+        self._build_tab_tax_spreadsheet(self.tab_frames["tax_sheet"])
 
         self.switch_main_tab("overview")
 
@@ -1301,6 +1326,534 @@ class ConfereFiscalDesktopApp:
         self.tree_matrix.configure(yscrollcommand=vsb.set)
         self.tree_matrix.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
+
+    # -------------------------------------------------------------------------
+    # PÁGINA 5B: TRIBUTAÇÃO VIA PLANILHA (V_ESTOQUE -> TABELAS REAIS DO CLIPP)
+    # -------------------------------------------------------------------------
+    def _build_tab_tax_spreadsheet(self, parent: tk.Frame) -> None:
+        # 1. Barra superior: carregar planilha + ler banco V_ESTOQUE
+        top_outer, top_inner = self._create_surface_card(parent, accent_top=PALETTE["indigo"], padx=12, pady=8)
+        top_outer.pack(fill="x", pady=(0, 8))
+
+        bar_row = tk.Frame(top_inner, bg=PALETTE["card_bg"])
+        bar_row.pack(fill="x")
+
+        ModernButton(
+            bar_row,
+            text="Carregar planilha (.xlsx / .csv)",
+            command=self._tax_browse_spreadsheet,
+            bg=PALETTE["indigo"],
+            hover_bg=PALETTE["indigo_hover"],
+            fg="#ffffff",
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 8))
+
+        ModernButton(
+            bar_row,
+            text="Ler produtos do banco (V_ESTOQUE)",
+            command=self._tax_load_db_estoque,
+            bg="#1e293b",
+            hover_bg="#334155",
+            fg="#38bdf8",
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 12))
+
+        self.lbl_tax_sources_status = tk.Label(
+            bar_row,
+            text="Carregue a planilha enviada pelo contador (.xlsx ou .csv) e leia o banco (.FDB) do passo 1.",
+            bg=PALETTE["card_bg"],
+            fg=PALETTE["text_secondary"],
+            font=("Segoe UI", 9),
+            anchor="w",
+            justify="left",
+        )
+        self.lbl_tax_sources_status.pack(side="left", fill="x", expand=True)
+
+        # 2. Painel de configuração: Esquerda = Condição de aplicação | Direita = Vínculo de colunas
+        cfg_row = tk.Frame(parent, bg=PALETTE["app_bg"])
+        cfg_row.pack(fill="x", pady=(0, 8))
+        cfg_row.columnconfigure(0, weight=5)
+        cfg_row.columnconfigure(1, weight=7)
+
+        # 2A. Card Esquerdo: Condição
+        cond_outer, cond_inner = self._create_surface_card(cfg_row, padx=12, pady=9)
+        cond_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+
+        tk.Label(
+            cond_inner,
+            text="1. Condição para aplicar (chave de busca na V_ESTOQUE)",
+            bg=PALETTE["card_bg"],
+            fg=PALETTE["text_primary"],
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+
+        r_c1 = tk.Frame(cond_inner, bg=PALETTE["card_bg"])
+        r_c1.pack(fill="x", pady=2)
+        tk.Label(r_c1, text="Campo no sistema:", bg=PALETTE["card_bg"], fg=PALETTE["text_secondary"], font=("Segoe UI", 8, "bold"), width=18, anchor="w").pack(side="left")
+        match_labels = [f["label"] for f in MATCH_CONDITION_FIELDS]
+        self.cb_tax_match_field = ttk.Combobox(r_c1, textvariable=self.var_tax_match_field, values=match_labels, state="readonly", width=30)
+        self.cb_tax_match_field.pack(side="left", fill="x", expand=True)
+
+        r_c2 = tk.Frame(cond_inner, bg=PALETTE["card_bg"])
+        r_c2.pack(fill="x", pady=2)
+        tk.Label(r_c2, text="Coluna da planilha:", bg=PALETTE["card_bg"], fg=PALETTE["text_secondary"], font=("Segoe UI", 8, "bold"), width=18, anchor="w").pack(side="left")
+        self.cb_tax_match_col = ttk.Combobox(r_c2, textvariable=self.var_tax_match_col, values=[], state="readonly", width=30)
+        self.cb_tax_match_col.pack(side="left", fill="x", expand=True)
+
+        r_c3 = tk.Frame(cond_inner, bg=PALETTE["card_bg"])
+        r_c3.pack(fill="x", pady=(6, 2))
+        tk.Label(r_c3, text="E também por (opc.):", bg=PALETTE["card_bg"], fg=PALETTE["text_muted"], font=("Segoe UI", 8), width=18, anchor="w").pack(side="left")
+        self.cb_tax_sec_field = ttk.Combobox(r_c3, textvariable=self.var_tax_sec_field, values=["(Nenhuma)"] + match_labels, state="readonly", width=30)
+        self.cb_tax_sec_field.pack(side="left", fill="x", expand=True)
+
+        r_c4 = tk.Frame(cond_inner, bg=PALETTE["card_bg"])
+        r_c4.pack(fill="x", pady=2)
+        tk.Label(r_c4, text="Coluna adicional:", bg=PALETTE["card_bg"], fg=PALETTE["text_muted"], font=("Segoe UI", 8), width=18, anchor="w").pack(side="left")
+        self.cb_tax_sec_col = ttk.Combobox(r_c4, textvariable=self.var_tax_sec_col, values=["(Nenhuma)"], state="readonly", width=30)
+        self.cb_tax_sec_col.pack(side="left", fill="x", expand=True)
+
+        tk.Checkbutton(
+            cond_inner,
+            text="Preencher somente campos vazios no banco (não sobrescrever)",
+            variable=self.var_tax_only_empty,
+            bg=PALETTE["card_bg"],
+            fg=PALETTE["text_primary"],
+            selectcolor="#f1f5f9",
+            activebackground=PALETTE["card_bg"],
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", pady=(6, 0))
+
+        tk.Checkbutton(
+            cond_inner,
+            text="Criar cópia de backup do .FDB antes de aplicar",
+            variable=self.var_tax_backup,
+            bg=PALETTE["card_bg"],
+            fg=PALETTE["text_primary"],
+            selectcolor="#f1f5f9",
+            activebackground=PALETTE["card_bg"],
+            font=("Segoe UI", 8, "bold"),
+        ).pack(anchor="w", pady=(2, 0))
+
+        # 2B. Card Direito: Vínculo de colunas (Planilha -> Sistema)
+        map_outer, map_inner = self._create_surface_card(cfg_row, padx=12, pady=9)
+        map_outer.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+
+        tk.Label(
+            map_inner,
+            text="2. Vincular colunas da planilha → campos do Clipp (tabelas reais da V_ESTOQUE)",
+            bg=PALETTE["card_bg"],
+            fg=PALETTE["text_primary"],
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 4))
+
+        map_canvas_holder = tk.Frame(map_inner, bg=PALETTE["card_bg"])
+        map_canvas_holder.pack(fill="both", expand=True)
+        self.tax_map_canvas = tk.Canvas(map_canvas_holder, bg=PALETTE["card_bg"], highlightthickness=0, height=145)
+        tax_map_sb = ttk.Scrollbar(map_canvas_holder, orient="vertical", command=self.tax_map_canvas.yview)
+        self.tax_map_frame = tk.Frame(self.tax_map_canvas, bg=PALETTE["card_bg"])
+        self.tax_map_frame.bind(
+            "<Configure>",
+            lambda _e: self.tax_map_canvas.configure(scrollregion=self.tax_map_canvas.bbox("all")),
+        )
+        self.tax_map_canvas.create_window((0, 0), window=self.tax_map_frame, anchor="nw")
+        self.tax_map_canvas.configure(yscrollcommand=tax_map_sb.set)
+        self.tax_map_canvas.pack(side="left", fill="both", expand=True)
+        tax_map_sb.pack(side="right", fill="y")
+
+        tk.Label(
+            self.tax_map_frame,
+            text="Carregue uma planilha (.xlsx ou .csv) para vincular suas colunas aos campos do sistema.",
+            bg=PALETTE["card_bg"],
+            fg=PALETTE["text_muted"],
+            font=("Segoe UI", 9),
+            pady=12,
+        ).pack(anchor="w")
+
+        # 3. Card Inferior: Ações + Prévia das alterações
+        prev_outer, prev_inner = self._create_surface_card(parent, padx=12, pady=10)
+        prev_outer.pack(fill="both", expand=True)
+
+        act_row = tk.Frame(prev_inner, bg=PALETTE["card_bg"])
+        act_row.pack(fill="x", pady=(0, 6))
+
+        ModernButton(
+            act_row,
+            text="Simular alterações (Prévia)",
+            command=self._tax_run_simulation,
+            bg=PALETTE["blue"],
+            hover_bg=PALETTE["blue_hover"],
+            fg="#ffffff",
+            padx=14,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 6))
+
+        ModernButton(
+            act_row,
+            text="Exportar script (.sql)",
+            command=self._tax_export_sql,
+            bg="#334155",
+            hover_bg="#475569",
+            fg="#ffffff",
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 6))
+
+        ModernButton(
+            act_row,
+            text="Aplicar no Banco (.FDB)",
+            command=self._tax_apply_to_db,
+            bg=PALETTE["emerald"],
+            hover_bg=PALETTE["emerald_hover"],
+            fg="#ffffff",
+            padx=14,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 10))
+
+        self.btn_tax_warnings = ModernButton(
+            act_row,
+            text="Ver avisos (0)",
+            command=self._tax_show_warnings,
+            bg="#fef3c7",
+            hover_bg="#fde68a",
+            fg="#92400e",
+            padx=10,
+            pady=6,
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.btn_tax_warnings.pack(side="left")
+
+        ent_ts = tk.Entry(
+            act_row,
+            textvariable=self.var_tax_search,
+            width=24,
+            bg="#f8fafc",
+            fg=PALETTE["text_primary"],
+            relief="flat",
+            bd=4,
+            highlightthickness=1,
+            highlightbackground="#cbd5e1",
+            highlightcolor=PALETTE["blue"],
+            font=("Segoe UI", 9),
+        )
+        ent_ts.pack(side="right", padx=4)
+        ent_ts.bind("<KeyRelease>", lambda _e: self._tax_populate_preview_tree())
+        tk.Label(act_row, text="Filtrar produto/NCM:", bg=PALETTE["card_bg"], fg=PALETTE["text_muted"], font=("Segoe UI", 9)).pack(side="right")
+
+        self.lbl_tax_sim_summary = tk.Label(
+            prev_inner,
+            text="Clique em 'Simular alterações (Prévia)' para conferir o que será alterado antes de gravar no banco.",
+            bg=PALETTE["card_bg"],
+            fg=PALETTE["text_secondary"],
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.lbl_tax_sim_summary.pack(anchor="w", pady=(0, 6))
+
+        cols_tax = ("id_estoque", "produto", "ncm", "condicao", "resumo")
+        self.tree_tax_preview = ttk.Treeview(prev_inner, columns=cols_tax, show="headings", height=12, style="Executive.Treeview")
+        for c, lbl, w, anc in [
+            ("id_estoque", "ID Estoque", 80, "center"),
+            ("produto", "Produto (V_ESTOQUE)", 290, "w"),
+            ("ncm", "NCM", 90, "center"),
+            ("condicao", "Condição aplicada", 140, "center"),
+            ("resumo", "Alterações (Antes → Depois)", 500, "w"),
+        ]:
+            self.tree_tax_preview.heading(c, text=lbl)
+            self.tree_tax_preview.column(c, width=w, anchor=anc)
+        self._configure_tree_tags(self.tree_tax_preview)
+        vsb_tax = ttk.Scrollbar(prev_inner, orient="vertical", command=self.tree_tax_preview.yview)
+        self.tree_tax_preview.configure(yscrollcommand=vsb_tax.set)
+        self.tree_tax_preview.pack(side="left", fill="both", expand=True)
+        vsb_tax.pack(side="right", fill="y")
+
+    def _tax_update_status_banner(self) -> None:
+        parts = []
+        if self.tax_sheet_data:
+            parts.append(f"Planilha: {self.tax_sheet_data['fileName']} ({self.tax_sheet_data['totalRows']} linhas)")
+        else:
+            parts.append("Planilha: não carregada")
+        if self.tax_estoque_snapshot:
+            n_p = len(self.tax_estoque_snapshot.get("products") or [])
+            n_ct = len(self.tax_estoque_snapshot.get("classTribByCode") or {})
+            parts.append(f"Banco (V_ESTOQUE): {n_p} produtos ({n_ct} códigos cClassTrib)")
+        else:
+            parts.append("Banco (V_ESTOQUE): ainda não lido")
+        self.lbl_tax_sources_status.configure(text="   •   ".join(parts))
+
+    def _tax_browse_spreadsheet(self) -> None:
+        path = filedialog.askopenfilename(
+            initialdir=self.last_browse_dir,
+            title="Selecionar planilha de tributação (.xlsx ou .csv)",
+            filetypes=[
+                ("Planilhas (*.xlsx, *.csv, *.txt)", "*.xlsx *.XLSX *.csv *.CSV *.txt *.TXT"),
+                ("Todos os arquivos (*.*)", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        self.last_browse_dir = str(Path(path).parent)
+        try:
+            self.root.config(cursor="watch")
+            self.root.update_idletasks()
+            sp = parse_tax_spreadsheet_bytes(Path(path).read_bytes(), os.path.basename(path))
+        except Exception as exc:
+            messagebox.showerror("Não foi possível ler a planilha", f"Erro ao abrir '{os.path.basename(path)}':\n{exc}")
+            return
+        finally:
+            self.root.config(cursor="")
+
+        self.tax_sheet_data = sp
+        self.tax_last_simulation = None
+        headers = sp["headers"]
+        sug = suggest_column_mappings(headers)
+
+        # Atualiza comboboxes de condição
+        self.cb_tax_match_col.configure(values=headers)
+        self.cb_tax_sec_col.configure(values=["(Nenhuma)"] + headers)
+        match_lbl = next((f["label"] for f in MATCH_CONDITION_FIELDS if f["key"] == sug["matchField"]), MATCH_CONDITION_FIELDS[0]["label"])
+        self.var_tax_match_field.set(match_lbl)
+        self.var_tax_match_col.set(sug["matchColumn"])
+        self.var_tax_sec_field.set("(Nenhuma)")
+        self.var_tax_sec_col.set("(Nenhuma)")
+
+        self._tax_rebuild_mapping_rows(headers, sp["rows"], sug["targetMappings"])
+        self._tax_update_status_banner()
+
+    def _tax_rebuild_mapping_rows(
+        self,
+        headers: List[str],
+        rows: List[Dict[str, str]],
+        suggested_targets: Dict[str, str],
+    ) -> None:
+        for child in self.tax_map_frame.winfo_children():
+            child.destroy()
+        self.tax_mapping_vars = {}
+
+        ignore_label = "(Ignorar esta coluna)"
+        target_labels = [ignore_label] + [f["label"] for f in TARGET_TAX_FIELDS]
+        key_to_label = {f["key"]: f["label"] for f in TARGET_TAX_FIELDS}
+
+        sample_row = rows[0] if rows else {}
+        for col_name in headers:
+            r_f = tk.Frame(self.tax_map_frame, bg=PALETTE["card_bg"])
+            r_f.pack(fill="x", pady=2)
+
+            ex_val = str(sample_row.get(col_name) or "").strip()
+            if len(ex_val) > 18:
+                ex_val = ex_val[:18] + "…"
+            lbl_txt = f"{col_name}" + (f"  (ex.: {ex_val})" if ex_val else "")
+            tk.Label(
+                r_f,
+                text=lbl_txt,
+                bg=PALETTE["card_bg"],
+                fg=PALETTE["text_primary"],
+                font=("Segoe UI", 8, "bold"),
+                width=34,
+                anchor="w",
+            ).pack(side="left")
+
+            tk.Label(r_f, text="→", bg=PALETTE["card_bg"], fg=PALETTE["text_muted"], font=("Segoe UI", 9, "bold")).pack(side="left", padx=4)
+
+            init_key = suggested_targets.get(col_name, "")
+            var_t = tk.StringVar(value=key_to_label.get(init_key, ignore_label))
+            self.tax_mapping_vars[col_name] = var_t
+            cb = ttk.Combobox(r_f, textvariable=var_t, values=target_labels, state="readonly", width=44)
+            cb.pack(side="left", fill="x", expand=True)
+
+    def _tax_load_db_estoque(self, silent: bool = False) -> bool:
+        fdb_path = self.var_db_path.get().strip()
+        if not fdb_path or not os.path.exists(fdb_path):
+            messagebox.showwarning(
+                "Banco Firebird não encontrado",
+                "Selecione o arquivo .FDB do cliente no passo 1 antes de ler os produtos da V_ESTOQUE.",
+            )
+            return False
+        try:
+            self.root.config(cursor="watch")
+            self.lbl_tax_sources_status.configure(text="Lendo produtos de V_ESTOQUE e códigos de TB_CLASS_TRIB no Firebird...")
+            self.root.update_idletasks()
+            snap = load_clipp_estoque_snapshot(fdb_path, **self._db_conn_args())
+        except Exception as exc:
+            messagebox.showerror("Erro ao ler V_ESTOQUE", f"Não foi possível consultar V_ESTOQUE no banco:\n{exc}")
+            self._tax_update_status_banner()
+            return False
+        finally:
+            self.root.config(cursor="")
+
+        self.tax_estoque_snapshot = snap
+        self._tax_update_status_banner()
+        if not silent:
+            messagebox.showinfo(
+                "Produtos carregados",
+                f"Leitura de V_ESTOQUE concluída com sucesso!\n\n"
+                f"• Produtos encontrados: {len(snap['products'])}\n"
+                f"• Códigos cClassTrib disponíveis (TB_CLASS_TRIB): {len(snap['classTribByCode'])}",
+            )
+        return True
+
+    def _tax_get_selected_mappings(self) -> Tuple[str, str, Optional[str], Optional[str], Dict[str, str]]:
+        match_lbl_to_key = {f["label"]: f["key"] for f in MATCH_CONDITION_FIELDS}
+        target_lbl_to_key = {f["label"]: f["key"] for f in TARGET_TAX_FIELDS}
+
+        m_field = match_lbl_to_key.get(self.var_tax_match_field.get(), "COD_NCM")
+        m_col = self.var_tax_match_col.get().strip()
+
+        s_field_raw = self.var_tax_sec_field.get().strip()
+        s_col_raw = self.var_tax_sec_col.get().strip()
+        s_field = match_lbl_to_key.get(s_field_raw) if s_field_raw != "(Nenhuma)" else None
+        s_col = s_col_raw if (s_field and s_col_raw and s_col_raw != "(Nenhuma)") else None
+
+        t_map: Dict[str, str] = {}
+        for col_name, var_t in self.tax_mapping_vars.items():
+            t_key = target_lbl_to_key.get(var_t.get().strip())
+            if t_key:
+                t_map[col_name] = t_key
+        return m_field, m_col, s_field, s_col, t_map
+
+    def _tax_run_simulation(self) -> None:
+        if not self.tax_sheet_data:
+            messagebox.showwarning("Carregue a planilha", "Carregue primeiro a planilha enviada pelo contador (.xlsx ou .csv).")
+            return
+        if not self.tax_estoque_snapshot:
+            if not self._tax_load_db_estoque(silent=True):
+                return
+
+        m_field, m_col, s_field, s_col, t_map = self._tax_get_selected_mappings()
+        try:
+            sim = simulate_tax_updates(
+                products=self.tax_estoque_snapshot["products"],
+                sheet_rows=self.tax_sheet_data["rows"],
+                match_field=m_field,
+                match_column=m_col,
+                target_mappings=t_map,
+                class_trib_by_code=self.tax_estoque_snapshot.get("classTribByCode"),
+                secondary_match_field=s_field,
+                secondary_match_column=s_col,
+                only_fill_empty=bool(self.var_tax_only_empty.get()),
+            )
+        except Exception as exc:
+            messagebox.showwarning("Verifique o mapeamento", str(exc))
+            return
+
+        self.tax_last_simulation = sim
+        sm = sim["summary"]
+        warns = sim["warnings"]
+        self.btn_tax_warnings.set_text(f"Ver avisos ({len(warns)})")
+        self.lbl_tax_sim_summary.configure(
+            text=(
+                f"Prévia: {sm['productsWithChangesCount']} produtos serão alterados ({sm['sqlStatementsCount']} comandos SQL)   •   "
+                f"Encontrados no banco: {sm['matchedProductsCount']} de {sm['totalProductsInDb']}   •   "
+                f"Já estavam iguais: {sm['unchangedProductsCount']}   •   "
+                f"Regras da planilha sem produto: {sm['unmatchedRulesCount']}"
+            ),
+            fg=PALETTE["emerald"] if sm["productsWithChangesCount"] > 0 else PALETTE["text_secondary"],
+        )
+        self._tax_populate_preview_tree()
+
+    def _tax_populate_preview_tree(self) -> None:
+        for i in self.tree_tax_preview.get_children():
+            self.tree_tax_preview.delete(i)
+        if not self.tax_last_simulation:
+            return
+        q = self.var_tax_search.get().strip().lower()
+        for idx, ch in enumerate(self.tax_last_simulation.get("changes") or []):
+            hay = f"{ch.get('id_estoque', '')} {ch.get('produto', '')} {ch.get('ncm', '')} {ch.get('resumo', '')}".lower()
+            if q and q not in hay:
+                continue
+            self.tree_tax_preview.insert(
+                "",
+                "end",
+                values=(
+                    ch.get("id_estoque", ""),
+                    ch.get("produto", ""),
+                    ch.get("ncm", ""),
+                    ch.get("condicao", ""),
+                    ch.get("resumo", ""),
+                ),
+                tags=("even" if idx % 2 == 0 else "odd",),
+            )
+
+    def _tax_show_warnings(self) -> None:
+        warns = (self.tax_last_simulation or {}).get("warnings") or []
+        if not warns:
+            messagebox.showinfo("Avisos da simulação", "Nenhum aviso ou conflito encontrado na simulação.")
+            return
+        preview_txt = "\n".join(f"• {w}" for w in warns[:30])
+        if len(warns) > 30:
+            preview_txt += f"\n\n... e mais {len(warns) - 30} avisos."
+        messagebox.showwarning(f"Avisos da simulação ({len(warns)})", preview_txt)
+
+    def _tax_export_sql(self) -> None:
+        if not self.tax_last_simulation or not self.tax_last_simulation.get("sqlStatements"):
+            messagebox.showwarning("Simule primeiro", "Clique em 'Simular alterações (Prévia)' antes de exportar o script SQL.")
+            return
+        path = filedialog.asksaveasfilename(
+            initialdir=self.last_browse_dir,
+            title="Salvar script SQL de atualização tributária",
+            defaultextension=".sql",
+            initialfile="atualizar_tributacao_clipp.sql",
+            filetypes=[("Script SQL (*.sql)", "*.sql"), ("Todos os arquivos (*.*)", "*.*")],
+        )
+        if not path:
+            return
+        meta = [
+            f"Banco: {self.var_db_path.get()}",
+            f"Planilha: {(self.tax_sheet_data or {}).get('fileName', '')}",
+            f"Condição: {self.var_tax_match_field.get()} = {self.var_tax_match_col.get()}",
+        ]
+        sql_text = build_sql_script_text(self.tax_last_simulation["sqlStatements"], meta)
+        Path(path).write_text(sql_text, encoding="utf-8")
+        self.last_browse_dir = str(Path(path).parent)
+        messagebox.showinfo("Script SQL salvo", f"Script com {len(self.tax_last_simulation['sqlStatements'])} comandos salvo em:\n{path}")
+
+    def _tax_apply_to_db(self) -> None:
+        if not self.tax_last_simulation or not self.tax_last_simulation.get("sqlStatements"):
+            messagebox.showwarning("Simule primeiro", "Clique em 'Simular alterações (Prévia)' para conferir o que será alterado antes de aplicar.")
+            return
+
+        sm = self.tax_last_simulation["summary"]
+        fdb_path = self.var_db_path.get().strip()
+        bkp_txt = "SIM (uma cópia de segurança será criada automaticamente)" if self.var_tax_backup.get() else "NÃO"
+        if not messagebox.askyesno(
+            "Confirmar gravação no Banco Firebird",
+            f"Deseja aplicar as alterações tributárias diretamente no banco?\n\n"
+            f"• Banco: {fdb_path}\n"
+            f"• Produtos que serão alterados: {sm['productsWithChangesCount']}\n"
+            f"• Total de comandos SQL: {sm['sqlStatementsCount']}\n"
+            f"• Backup automático antes de gravar: {bkp_txt}",
+        ):
+            return
+
+        try:
+            self.root.config(cursor="watch")
+            self.root.update_idletasks()
+            res = apply_tax_updates_to_firebird(
+                fdb_path=fdb_path,
+                sql_statements=self.tax_last_simulation["sqlStatements"],
+                create_backup=bool(self.var_tax_backup.get()),
+                **self._db_conn_args(),
+            )
+        except Exception as exc:
+            messagebox.showerror("Erro ao aplicar no banco", f"As alterações não foram gravadas:\n\n{exc}")
+            return
+        finally:
+            self.root.config(cursor="")
+
+        bkp_msg = f"\n• Backup salvo em: {res['backupPath']}" if res.get("backupPath") else ""
+        messagebox.showinfo(
+            "Tributação aplicada com sucesso",
+            f"Atualização tributária gravada no Firebird com sucesso!\n\n"
+            f"• Comandos executados: {res['executedCount']}{bkp_msg}",
+        )
+        # Recarrega snapshot de V_ESTOQUE e re-simula (agora deve mostrar 0 alterações pendentes)
+        if self._tax_load_db_estoque(silent=True):
+            self._tax_run_simulation()
 
     # -------------------------------------------------------------------------
     # PÁGINA 6: CONSOLE SQL & INSPEÇÃO DA BASE LOCAL
@@ -2420,6 +2973,8 @@ class ConfereFiscalDesktopApp:
         if tab == "events":
             filtro = radio_label(self.var_events_filter, [("Todas", "ALL"), ("Canceladas", "101"), ("Inutilizadas", "102")])
             return f"Canceladas e inutilizadas — {filtro}", [(f"Canceladas e inutilizadas — {filtro}", *grid(self.tree_events))]
+        if tab == "tax_sheet":
+            return "Tributação via Planilha (Prévia)", [("Alterações previstas (V_ESTOQUE)", *grid(self.tree_tax_preview))]
         return "ConfereFiscal", []
 
     def _export_meta(self) -> List[str]:

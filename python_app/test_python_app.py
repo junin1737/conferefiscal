@@ -543,6 +543,142 @@ class TestConfereFiscalPythonApp(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_11_tax_spreadsheet_mapping_and_simulation(self) -> None:
+        """Valida leitura (.csv e .xlsx), auto-mapeamento, simulação SQL e aba Desktop de Tributação (Planilha)."""
+        import tkinter as tk
+        from python_app.desktop_app import ConfereFiscalDesktopApp
+        from python_app.grid_export import build_xlsx
+        from python_app.tax_spreadsheet import (
+            build_sql_script_text,
+            parse_tax_spreadsheet_bytes,
+            simulate_tax_updates,
+            suggest_column_mappings,
+        )
+
+        # 1) CSV com linhas de título de relatório antes do cabeçalho real
+        csv_content = (
+            "EMPRESA EXEMPLO LTDA\n"
+            "Relatório de Estoque\n"
+            "\n"
+            "Descrição;CST;CEST;NCM;CST CBS/IBS;cClassTrib NFe;cClassTrib NFCe\n"
+            "AGUA MINERAL 500ML;60;0300100;22011000;000;000001;000001\n"
+            "REFRIGERANTE COLA 2L;60;0301000;22021000;200;200034;200034\n"
+            "REFRIGERANTE LARANJA 2L;60;0301100;22021000;200;200034;200034\n"
+        ).encode("utf-8")
+        parsed_csv = parse_tax_spreadsheet_bytes(csv_content, "tributacao_contador.csv")
+        self.assertEqual(parsed_csv["headerRowIndex"], 3)
+        self.assertEqual(parsed_csv["totalRows"], 3)
+        self.assertIn("NCM", parsed_csv["headers"])
+        self.assertIn("cClassTrib NFe", parsed_csv["headers"])
+
+        # 2) XLSX gerado em memória com build_xlsx (incluindo título/metadados acima do cabeçalho)
+        xlsx_bytes = build_xlsx(
+            "Planilha Tributação Contador",
+            ["Empresa Exemplo"],
+            [
+                (
+                    "Tributacao",
+                    ["Descrição", "CST", "CEST", "NCM", "cClassTrib NFe", "cClassTrib NFCe"],
+                    [
+                        ["AGUA MINERAL 500ML", "60", "0300100", "22011000", "000001", "000001"],
+                        ["REFRIGERANTE COLA 2L", "60", "0301000", "22021000", "200034", "200034"],
+                    ],
+                )
+            ],
+        )
+        parsed_xlsx = parse_tax_spreadsheet_bytes(xlsx_bytes, "tributacao_contador.xlsx")
+        self.assertEqual(parsed_xlsx["totalRows"], 2)
+        self.assertEqual(parsed_xlsx["rows"][0]["NCM"], "22011000")
+
+        # 3) Sugestão automática de condição (COD_NCM) e vínculo de colunas
+        sug = suggest_column_mappings(parsed_csv["headers"])
+        self.assertEqual(sug["matchField"], "COD_NCM")
+        self.assertEqual(sug["matchColumn"], "NCM")
+        self.assertEqual(sug["targetMappings"].get("CST"), "CST")
+        self.assertEqual(sug["targetMappings"].get("CEST"), "COD_CEST")
+        self.assertEqual(sug["targetMappings"].get("cClassTrib NFe"), "ID_CLASS_TRIB_NFE")
+        self.assertEqual(sug["targetMappings"].get("cClassTrib NFCe"), "ID_CLASS_TRIB_NFCE")
+
+        # 4) Simulação contra snapshot fictício da V_ESTOQUE + TB_CLASS_TRIB
+        products = [
+            {
+                "ID_ESTOQUE": "10",
+                "ID_IDENTIFICADOR": "10",
+                "PROD_SERV": "AGUA MINERAL 500ML",
+                "COD_NCM": "22011000",
+                "COD_CEST": "",
+                "CST": "000",
+                "ID_CLASS_TRIB_NFE": "",
+                "ID_CLASS_TRIB_NFE_CODE": "",
+                "ID_CLASS_TRIB_NFCE": "",
+                "ID_CLASS_TRIB_NFCE_CODE": "",
+            },
+            {
+                "ID_ESTOQUE": "11",
+                "ID_IDENTIFICADOR": "11",
+                "PROD_SERV": "REFRIGERANTE COLA 2L",
+                "COD_NCM": "22021000",
+                "COD_CEST": "0301000",
+                "CST": "060",
+                "ID_CLASS_TRIB_NFE": "",
+                "ID_CLASS_TRIB_NFE_CODE": "",
+                "ID_CLASS_TRIB_NFCE": "",
+                "ID_CLASS_TRIB_NFCE_CODE": "",
+            },
+        ]
+        class_trib_map = {
+            "000001": {"id": 1, "code": "000001", "cst": "000", "desc": "Tributação integral"},
+            "200034": {"id": 42, "code": "200034", "cst": "200", "desc": "Alíquota reduzida"},
+        }
+
+        sim_ncm = simulate_tax_updates(
+            products,
+            parsed_csv["rows"],
+            match_field="COD_NCM",
+            match_column="NCM",
+            target_mappings=sug["targetMappings"],
+            class_trib_by_code=class_trib_map,
+        )
+        self.assertEqual(sim_ncm["summary"]["matchedProductsCount"], 2)
+        self.assertEqual(sim_ncm["summary"]["productsWithChangesCount"], 2)
+        self.assertGreater(sim_ncm["summary"]["conflictsCount"], 0)
+        sql_blob = "\n".join(sim_ncm["sqlStatements"])
+        self.assertIn("UPDATE TB_EST_PRODUTO SET", sql_blob)
+        self.assertIn("COD_CEST = '0300100'", sql_blob)
+        self.assertIn("CST = '060'", sql_blob)
+        self.assertIn("UPDATE OR INSERT INTO TB_EST_TRIBUTOS (ID_ESTOQUE, ID_CLASS_TRIB) VALUES (10, 1)", sql_blob)
+        self.assertIn("UPDATE OR INSERT INTO TB_EST_TRIBUTOS_NFCE (ID_ESTOQUE, ID_CLASS_TRIB) VALUES (11, 42)", sql_blob)
+
+        script_txt = build_sql_script_text(sim_ncm["sqlStatements"], sim_ncm["summary"])
+        self.assertIn("COMMIT;", script_txt)
+
+        # 5) Simulação com condição secundária (NCM + Descrição) elimina conflito
+        sim_dual = simulate_tax_updates(
+            products,
+            parsed_csv["rows"],
+            match_field="COD_NCM",
+            match_column="NCM",
+            secondary_match_field="PROD_SERV",
+            secondary_match_column="Descrição",
+            target_mappings=sug["targetMappings"],
+            class_trib_by_code=class_trib_map,
+        )
+        self.assertEqual(sim_dual["summary"]["conflictsCount"], 0)
+        self.assertEqual(sim_dual["summary"]["matchedProductsCount"], 2)
+
+        # 6) Valida inicialização da aba "Tributação (Planilha)" na interface Desktop
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = ConfereFiscalDesktopApp(root)
+            root.update_idletasks()
+            self.assertIn("tax_sheet", app.tab_frames)
+            app.switch_main_tab("tax_sheet")
+            root.update_idletasks()
+            self.assertEqual(app.active_tab_key, "tax_sheet")
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
