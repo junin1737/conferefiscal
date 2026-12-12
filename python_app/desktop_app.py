@@ -35,6 +35,7 @@ from python_app.tax_spreadsheet import (
     TARGET_TAX_FIELDS,
     apply_tax_updates_to_firebird,
     build_sql_script_text,
+    format_target_value,
     load_clipp_estoque_snapshot,
     parse_tax_spreadsheet_bytes,
     simulate_tax_updates,
@@ -1638,33 +1639,52 @@ class ConfereFiscalDesktopApp:
         ignore_label = "(Ignorar esta coluna)"
         target_labels = [ignore_label] + [f["label"] for f in TARGET_TAX_FIELDS]
         key_to_label = {f["key"]: f["label"] for f in TARGET_TAX_FIELDS}
+        label_to_key = {f["label"]: f["key"] for f in TARGET_TAX_FIELDS}
 
         sample_row = rows[0] if rows else {}
         for col_name in headers:
             r_f = tk.Frame(self.tax_map_frame, bg=PALETTE["card_bg"])
             r_f.pack(fill="x", pady=2)
 
-            ex_val = str(sample_row.get(col_name) or "").strip()
-            if len(ex_val) > 18:
-                ex_val = ex_val[:18] + "…"
-            lbl_txt = f"{col_name}" + (f"  (ex.: {ex_val})" if ex_val else "")
-            tk.Label(
-                r_f,
-                text=lbl_txt,
-                bg=PALETTE["card_bg"],
-                fg=PALETTE["text_primary"],
-                font=("Segoe UI", 8, "bold"),
-                width=34,
-                anchor="w",
-            ).pack(side="left")
-
-            tk.Label(r_f, text="→", bg=PALETTE["card_bg"], fg=PALETTE["text_muted"], font=("Segoe UI", 9, "bold")).pack(side="left", padx=4)
-
+            raw_ex_val = str(sample_row.get(col_name) or "").strip()
             init_key = suggested_targets.get(col_name, "")
             var_t = tk.StringVar(value=key_to_label.get(init_key, ignore_label))
             self.tax_mapping_vars[col_name] = var_t
-            cb = ttk.Combobox(r_f, textvariable=var_t, values=target_labels, state="readonly", width=44)
+
+            lbl_col = tk.Label(
+                r_f,
+                text="",
+                bg=PALETTE["card_bg"],
+                fg=PALETTE["text_primary"],
+                font=("Segoe UI", 8, "bold"),
+                width=36,
+                anchor="w",
+            )
+            lbl_col.pack(side="left")
+
+            def _make_label_text(c_name: str, raw_v: str, t_label: str) -> str:
+                if not raw_v:
+                    return c_name
+                t_key = label_to_key.get(t_label, "")
+                ex_short = raw_v[:16] + "…" if len(raw_v) > 16 else raw_v
+                if t_key:
+                    _, disp_v, err = format_target_value(t_key, raw_v, None)
+                    if not err and disp_v and disp_v != raw_v:
+                        return f"{c_name}  (ex.: {ex_short} → {disp_v})"
+                return f"{c_name}  (ex.: {ex_short})"
+
+            lbl_col.configure(text=_make_label_text(col_name, raw_ex_val, var_t.get()))
+
+            tk.Label(r_f, text="→", bg=PALETTE["card_bg"], fg=PALETTE["text_muted"], font=("Segoe UI", 9, "bold")).pack(side="left", padx=4)
+
+            cb = ttk.Combobox(r_f, textvariable=var_t, values=target_labels, state="readonly", width=46)
             cb.pack(side="left", fill="x", expand=True)
+            cb.bind(
+                "<<ComboboxSelected>>",
+                lambda _e, lbl_w=lbl_col, cn=col_name, rv=raw_ex_val, vt=var_t: lbl_w.configure(
+                    text=_make_label_text(cn, rv, vt.get())
+                ),
+            )
 
     def _tax_load_db_estoque(self, silent: bool = False) -> bool:
         fdb_path = self.var_db_path.get().strip()

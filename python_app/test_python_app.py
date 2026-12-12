@@ -608,6 +608,7 @@ class TestConfereFiscalPythonApp(unittest.TestCase):
                 "COD_NCM": "22011000",
                 "COD_CEST": "",
                 "CST": "000",
+                "CST_CFE": "",
                 "ID_CLASS_TRIB_NFE": "",
                 "ID_CLASS_TRIB_NFE_CODE": "",
                 "ID_CLASS_TRIB_NFCE": "",
@@ -620,6 +621,7 @@ class TestConfereFiscalPythonApp(unittest.TestCase):
                 "COD_NCM": "22021000",
                 "COD_CEST": "0301000",
                 "CST": "060",
+                "CST_CFE": "",
                 "ID_CLASS_TRIB_NFE": "",
                 "ID_CLASS_TRIB_NFE_CODE": "",
                 "ID_CLASS_TRIB_NFCE": "",
@@ -645,7 +647,10 @@ class TestConfereFiscalPythonApp(unittest.TestCase):
         sql_blob = "\n".join(sim_ncm["sqlStatements"])
         self.assertIn("UPDATE TB_EST_PRODUTO SET", sql_blob)
         self.assertIn("COD_CEST = '0300100'", sql_blob)
+        # CST '60' vira '060' com zero à esquerda e preenche tanto CST quanto CST_CFE
         self.assertIn("CST = '060'", sql_blob)
+        self.assertIn("CST_CFE = '060'", sql_blob)
+        self.assertIn("UPDATE TB_EST_PRODUTO SET CST_CFE = '060' WHERE ID_IDENTIFICADOR = 11;", sql_blob)
         self.assertIn("UPDATE OR INSERT INTO TB_EST_TRIBUTOS (ID_ESTOQUE, ID_CLASS_TRIB) VALUES (10, 1)", sql_blob)
         self.assertIn("UPDATE OR INSERT INTO TB_EST_TRIBUTOS_NFCE (ID_ESTOQUE, ID_CLASS_TRIB) VALUES (11, 42)", sql_blob)
 

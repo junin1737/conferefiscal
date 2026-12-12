@@ -139,7 +139,7 @@ MATCH_FIELD_BY_KEY: Dict[str, Dict[str, Any]] = {f["key"]: f for f in MATCH_COND
 TARGET_TAX_FIELDS: List[Dict[str, Any]] = [
     {
         "key": "CST",
-        "label": "CST ICMS (TB_EST_PRODUTO.CST)",
+        "label": "CST ICMS + CST CF-e (TB_EST_PRODUTO.CST e CST_CFE)",
         "table": "TB_EST_PRODUTO",
         "column": "CST",
         "view_col": "CST",
@@ -147,7 +147,20 @@ TARGET_TAX_FIELDS: List[Dict[str, Any]] = [
         "kind": "digits_pad",
         "pad": 3,
         "allow_zero": True,
+        "also_targets": ["CST_CFE"],
         "aliases": ["cst", "cst icms", "icms cst"],
+    },
+    {
+        "key": "CST_SOMENTE",
+        "label": "CST ICMS somente (TB_EST_PRODUTO.CST)",
+        "table": "TB_EST_PRODUTO",
+        "column": "CST",
+        "view_col": "CST",
+        "pk_col": "ID_IDENTIFICADOR",
+        "kind": "digits_pad",
+        "pad": 3,
+        "allow_zero": True,
+        "aliases": [],
     },
     {
         "key": "CSOSN",
@@ -355,7 +368,7 @@ TARGET_TAX_FIELDS: List[Dict[str, Any]] = [
     },
     {
         "key": "CST_CFE",
-        "label": "CST CF-e / SAT (TB_EST_PRODUTO.CST_CFE)",
+        "label": "CST CF-e / SAT somente (TB_EST_PRODUTO.CST_CFE)",
         "table": "TB_EST_PRODUTO",
         "column": "CST_CFE",
         "view_col": "CST_CFE",
@@ -991,6 +1004,7 @@ def simulate_tax_updates(
         else:
             rule_key = (k1,)
 
+        explicit_target_keys = set(active_mappings.values())
         parsed_vals: Dict[str, Tuple[Any, str]] = {}
         for s_col, t_key in active_mappings.items():
             sql_v, disp_v, err = format_target_value(t_key, srow.get(s_col, ""), class_trib_by_code)
@@ -999,6 +1013,11 @@ def simulate_tax_updates(
                 continue
             if sql_v is not None:
                 parsed_vals[t_key] = (sql_v, disp_v)
+                for extra_key in TARGET_FIELD_BY_KEY[t_key].get("also_targets") or []:
+                    if extra_key in TARGET_FIELD_BY_KEY and extra_key not in explicit_target_keys:
+                        ex_sql_v, ex_disp_v, ex_err = format_target_value(extra_key, srow.get(s_col, ""), class_trib_by_code)
+                        if not ex_err and ex_sql_v is not None:
+                            parsed_vals[extra_key] = (ex_sql_v, ex_disp_v)
 
         if not parsed_vals:
             continue

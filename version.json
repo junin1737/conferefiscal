@@ -1,14 +1,15 @@
 {
   "appName": "ConfereFiscal",
-  "version": "1.2.12",
+  "version": "1.2.13",
   "channel": "stable",
-  "releaseDate": "2026-12-11",
+  "releaseDate": "2026-12-12",
   "repository": "junin1737/conferefiscal",
   "repositoryUrl": "https://github.com/junin1737/conferefiscal",
   "branch": "main",
   "installerAssetName": "Instalador_ConfereFiscal_Setup.exe",
-  "portableAssetName": "ConfereFiscal_Portatil_v1.2.12.zip",
+  "portableAssetName": "ConfereFiscal_Portatil_v1.2.13.zip",
   "changelog": [
+    "v1.2.13 - CST preenche tambem CST_CFE e exibe previa de zero a esquerda (ex.: 60 -> 060)",
     "v1.2.12 - Nova aba Tributacao (Planilha) para preencher tributacao na V_ESTOQUE via .xlsx/.csv",
     "v1.2.11 - Opção de validação com banco ou sem banco (comparando somente XML × relatório PDF)",
     "v1.2.10 - Prioriza XML autorizado sobre cópias sem protocolo na importação e filtra exportação pelo banco e relatório",
@@ -31,6 +32,11 @@
     "v1.0.0 - Lançamento inicial do Dashboard Executivo de Conciliação e Auditoria Fiscal (NF-e 55 / NFC-e 65 / Firebird / XML / PDF)"
   ],
   "history": [
+    {
+      "version": "1.2.13",
+      "date": "2026-12-12",
+      "summary": "CST preenche tambem CST_CFE e exibe previa de zero a esquerda (ex.: 60 -> 060)"
+    },
     {
       "version": "1.2.12",
       "date": "2026-12-11",
