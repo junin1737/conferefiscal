@@ -1,14 +1,15 @@
 {
   "appName": "ConfereFiscal",
-  "version": "1.2.13",
+  "version": "1.2.14",
   "channel": "stable",
   "releaseDate": "2026-12-12",
   "repository": "junin1737/conferefiscal",
   "repositoryUrl": "https://github.com/junin1737/conferefiscal",
   "branch": "main",
   "installerAssetName": "Instalador_ConfereFiscal_Setup.exe",
-  "portableAssetName": "ConfereFiscal_Portatil_v1.2.13.zip",
+  "portableAssetName": "ConfereFiscal_Portatil_v1.2.14.zip",
   "changelog": [
+    "v1.2.14 - Sugestao automatica de CSOSN/CFOP na mudanca de CST (060->000 / outro->060) e protecao com relatorio para CFOP 5101/5401",
     "v1.2.13 - CST preenche tambem CST_CFE e exibe previa de zero a esquerda (ex.: 60 -> 060)",
     "v1.2.12 - Nova aba Tributacao (Planilha) para preencher tributacao na V_ESTOQUE via .xlsx/.csv",
     "v1.2.11 - Opção de validação com banco ou sem banco (comparando somente XML × relatório PDF)",
@@ -32,6 +33,11 @@
     "v1.0.0 - Lançamento inicial do Dashboard Executivo de Conciliação e Auditoria Fiscal (NF-e 55 / NFC-e 65 / Firebird / XML / PDF)"
   ],
   "history": [
+    {
+      "version": "1.2.14",
+      "date": "2026-12-12",
+      "summary": "Sugestao automatica de CSOSN/CFOP na mudanca de CST (060->000 / outro->060) e protecao com relatorio para CFOP 5101/5401"
+    },
     {
       "version": "1.2.13",
       "date": "2026-12-12",

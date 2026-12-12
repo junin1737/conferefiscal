@@ -684,6 +684,81 @@ class TestConfereFiscalPythonApp(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_12_tax_transition_rules_and_cfop_5101_5401_protection(self) -> None:
+        """Valida regras de transição CST (060→000 e outro→060) para CSOSN/CFOP e proteção de CFOP 5101/5401."""
+        from python_app.tax_spreadsheet import simulate_tax_updates
+
+        sheet_rows = [
+            {"NCM": "22011000", "CST": "0", "CEST": "0300100"},    # 060 -> 000
+            {"NCM": "22021000", "CST": "60", "CEST": "0301000"},   # 000 -> 060
+            {"NCM": "19059090", "CST": "60", "CEST": "1706200"},   # CFOP 5101 protegido
+            {"NCM": "21069090", "CST": "0", "CEST": "1709900"},    # CFOP_NF 5401 protegido
+        ]
+        products = [
+            {
+                "ID_ESTOQUE": "101", "ID_IDENTIFICADOR": "101", "PROD_SERV": "PRODUTO ST PARA TRIBUTADO",
+                "COD_NCM": "22011000", "COD_CEST": "", "CST": "060", "CST_CFE": "060",
+                "CSOSN": "500", "CSOSN_CFE": "500", "CFOP": "5405", "CFOP_NF": "5405",
+            },
+            {
+                "ID_ESTOQUE": "102", "ID_IDENTIFICADOR": "102", "PROD_SERV": "PRODUTO TRIBUTADO PARA ST",
+                "COD_NCM": "22021000", "COD_CEST": "", "CST": "000", "CST_CFE": "000",
+                "CSOSN": "102", "CSOSN_CFE": "102", "CFOP": "5102", "CFOP_NF": "5102",
+            },
+            {
+                "ID_ESTOQUE": "103", "ID_IDENTIFICADOR": "103", "PROD_SERV": "PRODUCAO PROPRIA 5101",
+                "COD_NCM": "19059090", "COD_CEST": "", "CST": "000", "CST_CFE": "000",
+                "CSOSN": "102", "CSOSN_CFE": "102", "CFOP": "5101", "CFOP_NF": "5101",
+            },
+            {
+                "ID_ESTOQUE": "104", "ID_IDENTIFICADOR": "104", "PROD_SERV": "PRODUCAO PROPRIA ST 5401",
+                "COD_NCM": "21069090", "COD_CEST": "", "CST": "060", "CST_CFE": "060",
+                "CSOSN": "500", "CSOSN_CFE": "500", "CFOP": "5405", "CFOP_NF": "5401",
+            },
+        ]
+        mappings = {"CST": "CST", "CEST": "COD_CEST"}
+
+        # 1) Sem ajuste automático: detecta sugestões, mas não muda CSOSN/CFOP ainda
+        sim_off = simulate_tax_updates(
+            products, sheet_rows, "COD_NCM", "NCM", mappings, auto_adjust_csosn_cfop=False
+        )
+        self.assertEqual(sim_off["transitionSuggestions"]["count060To000"], 1)
+        self.assertEqual(sim_off["transitionSuggestions"]["countOtherTo060"], 1)
+        self.assertEqual(sim_off["transitionSuggestions"]["countTotal"], 2)
+        self.assertFalse(sim_off["transitionSuggestions"]["autoAdjustApplied"])
+        sql_off = "\n".join(sim_off["sqlStatements"])
+        self.assertNotIn("CSOSN =", sql_off)
+        self.assertNotIn("CFOP =", sql_off)
+
+        # 2) Com ajuste automático: aplica 060->000 (CSOSN/CSOSN_CFE=102, CFOP=5102) e outro->060 (CSOSN/CSOSN_CFE=500, CFOP=5405)
+        sim_on = simulate_tax_updates(
+            products, sheet_rows, "COD_NCM", "NCM", mappings, auto_adjust_csosn_cfop=True
+        )
+        self.assertTrue(sim_on["transitionSuggestions"]["autoAdjustApplied"])
+        sql_on = "\n".join(sim_on["sqlStatements"])
+        self.assertIn("CSOSN = '102'", sql_on)
+        self.assertIn("CSOSN_CFE = '102'", sql_on)
+        self.assertIn("CFOP = '5102'", sql_on)
+        self.assertIn("CFOP_NF = '5102'", sql_on)
+        self.assertIn("CSOSN = '500'", sql_on)
+        self.assertIn("CSOSN_CFE = '500'", sql_on)
+        self.assertIn("CFOP = '5405'", sql_on)
+        self.assertIn("CFOP_NF = '5405'", sql_on)
+
+        # 3) Proteção CFOP 5101 e 5401: NÃO altera CST/CSOSN nos itens 103 e 104, mas gera relatório de conferência
+        prot = sim_on["protectedCfopItems"]
+        self.assertEqual(len(prot), 2)
+        self.assertEqual({p["id_estoque"] for p in prot}, {"103", "104"})
+        for pid in ("103", "104"):
+            stmts_pid = [s for s in sim_on["sqlStatements"] if f"ID_IDENTIFICADOR = {pid};" in s or f"ID_ESTOQUE = {pid};" in s]
+            joined_pid = "\n".join(stmts_pid)
+            self.assertNotIn("CST =", joined_pid)
+            self.assertNotIn("CST_CFE =", joined_pid)
+            self.assertNotIn("CSOSN =", joined_pid)
+            self.assertNotIn("CSOSN_CFE =", joined_pid)
+            # CEST ainda pode ser atualizado normalmente
+            self.assertIn("COD_CEST =", joined_pid)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

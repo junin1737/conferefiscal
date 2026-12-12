@@ -295,6 +295,7 @@ class ConfereFiscalDesktopApp:
         self.var_tax_sec_field = tk.StringVar(value="(Nenhuma)")
         self.var_tax_sec_col = tk.StringVar(value="")
         self.var_tax_only_empty = tk.BooleanVar(value=False)
+        self.var_tax_auto_adjust_csosn_cfop = tk.BooleanVar(value=False)
         self.var_tax_backup = tk.BooleanVar(value=True)
         self.var_tax_search = tk.StringVar(value="")
 
@@ -1430,6 +1431,17 @@ class ConfereFiscalDesktopApp:
 
         tk.Checkbutton(
             cond_inner,
+            text="Ajustar CSOSN/CSOSN_CFE e CFOP ao mudar CST (060→000 ou outro→060)",
+            variable=self.var_tax_auto_adjust_csosn_cfop,
+            bg=PALETTE["card_bg"],
+            fg=PALETTE["indigo"],
+            selectcolor="#f1f5f9",
+            activebackground=PALETTE["card_bg"],
+            font=("Segoe UI", 8, "bold"),
+        ).pack(anchor="w", pady=(2, 0))
+
+        tk.Checkbutton(
+            cond_inner,
             text="Criar cópia de backup do .FDB antes de aplicar",
             variable=self.var_tax_backup,
             bg=PALETTE["card_bg"],
@@ -1528,7 +1540,20 @@ class ConfereFiscalDesktopApp:
             pady=6,
             font=("Segoe UI", 8, "bold"),
         )
-        self.btn_tax_warnings.pack(side="left")
+        self.btn_tax_warnings.pack(side="left", padx=(0, 6))
+
+        self.btn_tax_protected_report = ModernButton(
+            act_row,
+            text="Relatório CFOP 5101/5401 (0)",
+            command=self._tax_show_protected_cfop_report,
+            bg="#ffedd5",
+            hover_bg="#fed7aa",
+            fg="#9a3412",
+            padx=10,
+            pady=6,
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.btn_tax_protected_report.pack(side="left")
 
         ent_ts = tk.Entry(
             act_row,
@@ -1756,6 +1781,7 @@ class ConfereFiscalDesktopApp:
                 secondary_match_field=s_field,
                 secondary_match_column=s_col,
                 only_fill_empty=bool(self.var_tax_only_empty.get()),
+                auto_adjust_csosn_cfop=bool(self.var_tax_auto_adjust_csosn_cfop.get()),
             )
         except Exception as exc:
             messagebox.showwarning("Verifique o mapeamento", str(exc))
@@ -1764,13 +1790,27 @@ class ConfereFiscalDesktopApp:
         self.tax_last_simulation = sim
         sm = sim["summary"]
         warns = sim["warnings"]
+        prot_items = sim.get("protectedCfopItems") or []
+        tsug = sim.get("transitionSuggestions") or {}
         self.btn_tax_warnings.set_text(f"Ver avisos ({len(warns)})")
+        self.btn_tax_protected_report.set_text(f"Relatório CFOP 5101/5401 ({len(prot_items)})")
+
+        extra_parts = []
+        if prot_items:
+            extra_parts.append(f"CFOP 5101/5401 protegidos: {len(prot_items)}")
+        if tsug.get("countTotal"):
+            if tsug.get("autoAdjustApplied"):
+                extra_parts.append(f"CSOSN/CFOP autoajustados: {tsug['countTotal']}")
+            else:
+                extra_parts.append(f"Sugestão CSOSN/CFOP: {tsug['countTotal']} itens")
+        extra_str = ("   •   " + "   •   ".join(extra_parts)) if extra_parts else ""
+
         self.lbl_tax_sim_summary.configure(
             text=(
                 f"Prévia: {sm['productsWithChangesCount']} produtos serão alterados ({sm['sqlStatementsCount']} comandos SQL)   •   "
                 f"Encontrados no banco: {sm['matchedProductsCount']} de {sm['totalProductsInDb']}   •   "
-                f"Já estavam iguais: {sm['unchangedProductsCount']}   •   "
-                f"Regras da planilha sem produto: {sm['unmatchedRulesCount']}"
+                f"Já estavam iguais: {sm['unchangedProductsCount']}"
+                f"{extra_str}"
             ),
             fg=PALETTE["emerald"] if sm["productsWithChangesCount"] > 0 else PALETTE["text_secondary"],
         )
@@ -1809,9 +1849,182 @@ class ConfereFiscalDesktopApp:
             preview_txt += f"\n\n... e mais {len(warns) - 30} avisos."
         messagebox.showwarning(f"Avisos da simulação ({len(warns)})", preview_txt)
 
+    def _tax_maybe_suggest_csosn_cfop_adjustment(self) -> bool:
+        """
+        Se houver itens mudando de CST (060→000 ou outro→060) e o ajuste automático ainda não estiver ativo,
+        pergunta ao usuário se deseja ajustar automaticamente CSOSN, CSOSN_CFE e CFOP.
+        Retorna False se o usuário cancelar a operação.
+        """
+        sim = self.tax_last_simulation or {}
+        tsug = sim.get("transitionSuggestions") or {}
+        total_sug = int(tsug.get("countTotal") or 0)
+        if total_sug <= 0 or tsug.get("autoAdjustApplied"):
+            return True
+
+        n_60_00 = int(tsug.get("count060To000") or 0)
+        n_to_60 = int(tsug.get("countOtherTo060") or 0)
+        linhas = []
+        if n_60_00:
+            linhas.append(f"• {n_60_00} item(ns) mudando de CST 060 → 000 (CSOSN/CSOSN_CFE 500 → 102 e CFOP → 5102)")
+        if n_to_60:
+            linhas.append(f"• {n_to_60} item(ns) mudando para CST 060 (CSOSN/CSOSN_CFE → 500 e CFOP → 5405)")
+
+        resp = messagebox.askyesnocancel(
+            "Sugestão: ajustar CSOSN e CFOP?",
+            f"Foram identificados {total_sug} produto(s) com alteração de CST:\n\n"
+            + "\n".join(linhas)
+            + "\n\nDeseja ajustar automaticamente CSOSN, CSOSN_CFE e CFOP para esses itens?\n"
+            "(Itens com CFOP 5101 ou 5401 permanecem protegidos e não têm CST/CSOSN alterados.)\n\n"
+            "• Sim: ajustar CSOSN e CFOP automaticamente\n"
+            "• Não: aplicar somente as colunas da planilha\n"
+            "• Cancelar: voltar sem aplicar",
+        )
+        if resp is None:
+            return False
+        if resp:
+            self.var_tax_auto_adjust_csosn_cfop.set(True)
+            self._tax_run_simulation()
+        return True
+
+    def _tax_show_protected_cfop_report(self) -> None:
+        items = (self.tax_last_simulation or {}).get("protectedCfopItems") or []
+        if not items:
+            messagebox.showinfo(
+                "Relatório CFOP 5101 / 5401",
+                "Nenhum produto com CFOP 5101 ou 5401 teve alteração de CST/CSOSN bloqueada nesta simulação.",
+            )
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title(f"Relatório de Conferência — CFOP 5101 / 5401 ({len(items)} itens)")
+        win.geometry("1040x520")
+        win.configure(bg=PALETTE["app_bg"])
+        win.transient(self.root)
+
+        hdr = tk.Frame(win, bg="#fff7ed", padx=14, pady=10)
+        hdr.pack(fill="x")
+        tk.Label(
+            hdr,
+            text=f"{len(items)} produto(s) com CFOP 5101 ou 5401 — CST e CSOSN NÃO foram alterados",
+            bg="#fff7ed",
+            fg="#9a3412",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            hdr,
+            text="Exporte este relatório em Excel ou PDF para enviar ao cliente/contador conferir esses itens manualmente.",
+            bg="#fff7ed",
+            fg="#7c2d12",
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(2, 0))
+
+        cols = ("id_estoque", "produto", "ncm", "cfop_atual", "cfop_nf_atual", "cst_atual", "csosn_atual", "bloqueado")
+        headers_export = [
+            "ID Estoque", "Produto", "NCM", "CFOP Atual", "CFOP NF Atual",
+            "CST Atual", "CSOSN Atual", "Alteração bloqueada (Planilha)", "Motivo",
+        ]
+
+        tbl_frame = tk.Frame(win, bg=PALETTE["app_bg"], padx=10, pady=8)
+        tbl_frame.pack(fill="both", expand=True)
+        tree = ttk.Treeview(tbl_frame, columns=cols, show="headings", style="Executive.Treeview")
+        for c, lbl, w, anc in [
+            ("id_estoque", "ID Estoque", 75, "center"),
+            ("produto", "Produto (V_ESTOQUE)", 250, "w"),
+            ("ncm", "NCM", 80, "center"),
+            ("cfop_atual", "CFOP", 65, "center"),
+            ("cfop_nf_atual", "CFOP NF", 70, "center"),
+            ("cst_atual", "CST Atual", 70, "center"),
+            ("csosn_atual", "CSOSN Atual", 80, "center"),
+            ("bloqueado", "Alteração bloqueada (Planilha)", 290, "w"),
+        ]:
+            tree.heading(c, text=lbl)
+            tree.column(c, width=w, anchor=anc)
+        self._configure_tree_tags(tree)
+        vsb = ttk.Scrollbar(tbl_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        export_rows: List[List[str]] = []
+        for idx, it in enumerate(items):
+            tree.insert(
+                "",
+                "end",
+                values=(
+                    it.get("id_estoque", ""),
+                    it.get("produto", ""),
+                    it.get("ncm", ""),
+                    it.get("cfop_atual", ""),
+                    it.get("cfop_nf_atual", ""),
+                    it.get("cst_atual", ""),
+                    it.get("csosn_atual", ""),
+                    it.get("alteracao_bloqueada", ""),
+                ),
+                tags=("even" if idx % 2 == 0 else "odd",),
+            )
+            export_rows.append([
+                it.get("id_estoque", ""),
+                it.get("produto", ""),
+                it.get("ncm", ""),
+                it.get("cfop_atual", ""),
+                it.get("cfop_nf_atual", ""),
+                it.get("cst_atual", ""),
+                it.get("csosn_atual", ""),
+                it.get("alteracao_bloqueada", ""),
+                it.get("motivo", ""),
+            ])
+
+        def _export_prot(fmt: str) -> None:
+            ext = ".xlsx" if fmt == "xlsx" else ".pdf"
+            ft = [("Planilha Excel (*.xlsx)", "*.xlsx")] if fmt == "xlsx" else [("Relatório PDF (*.pdf)", "*.pdf")]
+            path = filedialog.asksaveasfilename(
+                parent=win,
+                initialdir=self.last_browse_dir,
+                title=f"Exportar Relatório CFOP 5101/5401 ({ext})",
+                defaultextension=ext,
+                initialfile=f"conferencia_cfop_5101_5401{ext}",
+                filetypes=ft,
+            )
+            if not path:
+                return
+            meta = [
+                f"Banco: {self.var_db_path.get()}",
+                f"Planilha: {(self.tax_sheet_data or {}).get('fileName', '')}",
+                f"Total de itens com CFOP 5101/5401 protegidos: {len(items)}",
+            ]
+            sections = [("Produtos com CFOP 5101 / 5401 — CST e CSOSN não alterados", headers_export, export_rows)]
+            data = (
+                build_xlsx("Conferência de Tributação — CFOP 5101 / 5401", meta, sections)
+                if fmt == "xlsx"
+                else build_pdf("Conferência de Tributação — CFOP 5101 / 5401", meta, sections)
+            )
+            Path(path).write_bytes(data)
+            self.last_browse_dir = str(Path(path).parent)
+            messagebox.showinfo("Relatório salvo", f"Relatório salvo com sucesso em:\n{path}", parent=win)
+
+        foot = tk.Frame(win, bg=PALETTE["app_bg"], padx=10, pady=8)
+        foot.pack(fill="x")
+        ModernButton(
+            foot, text="Exportar Excel (.xlsx)", command=lambda: _export_prot("xlsx"),
+            bg=PALETTE["emerald"], hover_bg=PALETTE["emerald_hover"], fg="#ffffff",
+            padx=14, pady=6, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 8))
+        ModernButton(
+            foot, text="Exportar PDF (.pdf)", command=lambda: _export_prot("pdf"),
+            bg=PALETTE["blue"], hover_bg=PALETTE["blue_hover"], fg="#ffffff",
+            padx=14, pady=6, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 8))
+        ModernButton(
+            foot, text="Fechar", command=win.destroy,
+            bg="#e2e8f0", hover_bg="#cbd5e1", fg=PALETTE["text_primary"],
+            padx=14, pady=6, font=("Segoe UI", 9, "bold"),
+        ).pack(side="right")
+
     def _tax_export_sql(self) -> None:
         if not self.tax_last_simulation or not self.tax_last_simulation.get("sqlStatements"):
             messagebox.showwarning("Simule primeiro", "Clique em 'Simular alterações (Prévia)' antes de exportar o script SQL.")
+            return
+        if not self._tax_maybe_suggest_csosn_cfop_adjustment():
             return
         path = filedialog.asksaveasfilename(
             initialdir=self.last_browse_dir,
@@ -1836,17 +2049,25 @@ class ConfereFiscalDesktopApp:
         if not self.tax_last_simulation or not self.tax_last_simulation.get("sqlStatements"):
             messagebox.showwarning("Simule primeiro", "Clique em 'Simular alterações (Prévia)' para conferir o que será alterado antes de aplicar.")
             return
+        if not self._tax_maybe_suggest_csosn_cfop_adjustment():
+            return
 
         sm = self.tax_last_simulation["summary"]
+        prot_before = list(self.tax_last_simulation.get("protectedCfopItems") or [])
         fdb_path = self.var_db_path.get().strip()
         bkp_txt = "SIM (uma cópia de segurança será criada automaticamente)" if self.var_tax_backup.get() else "NÃO"
+        prot_txt = (
+            f"\n• Itens com CFOP 5101/5401 protegidos (CST/CSOSN mantidos): {len(prot_before)}"
+            if prot_before
+            else ""
+        )
         if not messagebox.askyesno(
             "Confirmar gravação no Banco Firebird",
             f"Deseja aplicar as alterações tributárias diretamente no banco?\n\n"
             f"• Banco: {fdb_path}\n"
             f"• Produtos que serão alterados: {sm['productsWithChangesCount']}\n"
             f"• Total de comandos SQL: {sm['sqlStatementsCount']}\n"
-            f"• Backup automático antes de gravar: {bkp_txt}",
+            f"• Backup automático antes de gravar: {bkp_txt}{prot_txt}",
         ):
             return
 
@@ -1866,14 +2087,29 @@ class ConfereFiscalDesktopApp:
             self.root.config(cursor="")
 
         bkp_msg = f"\n• Backup salvo em: {res['backupPath']}" if res.get("backupPath") else ""
-        messagebox.showinfo(
-            "Tributação aplicada com sucesso",
-            f"Atualização tributária gravada no Firebird com sucesso!\n\n"
-            f"• Comandos executados: {res['executedCount']}{bkp_msg}",
-        )
-        # Recarrega snapshot de V_ESTOQUE e re-simula (agora deve mostrar 0 alterações pendentes)
+        if prot_before:
+            open_rep = messagebox.askyesno(
+                "Tributação aplicada com sucesso",
+                f"Atualização tributária gravada no Firebird com sucesso!\n\n"
+                f"• Comandos executados: {res['executedCount']}{bkp_msg}\n\n"
+                f"Atenção: {len(prot_before)} item(ns) com CFOP 5101/5401 tiveram CST/CSOSN preservados.\n"
+                f"Deseja abrir agora o Relatório de Conferência (CFOP 5101/5401) para exportar ao cliente?",
+            )
+        else:
+            open_rep = False
+            messagebox.showinfo(
+                "Tributação aplicada com sucesso",
+                f"Atualização tributária gravada no Firebird com sucesso!\n\n"
+                f"• Comandos executados: {res['executedCount']}{bkp_msg}",
+            )
+
+        # Recarrega snapshot de V_ESTOQUE e re-simula (mantendo lista de protegidos se o usuário pediu o relatório)
         if self._tax_load_db_estoque(silent=True):
             self._tax_run_simulation()
+        if open_rep and self.tax_last_simulation is not None:
+            if not self.tax_last_simulation.get("protectedCfopItems"):
+                self.tax_last_simulation["protectedCfopItems"] = prot_before
+            self._tax_show_protected_cfop_report()
 
     # -------------------------------------------------------------------------
     # PÁGINA 6: CONSOLE SQL & INSPEÇÃO DA BASE LOCAL

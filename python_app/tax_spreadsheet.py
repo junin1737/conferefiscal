@@ -950,6 +950,20 @@ def format_target_value(
     return raw_s, raw_s, None
 
 
+PROTECTED_CFOPS = {"5101", "5401"}
+_CST_CSOSN_PROTECTED_KEYS = {"CST", "CST_SOMENTE", "CST_CFE", "CSOSN", "CSOSN_CFE"}
+
+
+def _norm_cfop4(val: Any) -> str:
+    d = _digits_only(val)
+    return d.zfill(4)[:4] if d else ""
+
+
+def _norm_code3(val: Any) -> str:
+    d = _digits_only(val)
+    return d.zfill(3)[:3] if d else ""
+
+
 def simulate_tax_updates(
     products: List[Dict[str, Any]],
     sheet_rows: List[Dict[str, str]],
@@ -960,6 +974,7 @@ def simulate_tax_updates(
     secondary_match_field: Optional[str] = None,
     secondary_match_column: Optional[str] = None,
     only_fill_empty: bool = False,
+    auto_adjust_csosn_cfop: bool = False,
 ) -> Dict[str, Any]:
     """
     Cruza a planilha do contador com os produtos da `V_ESTOQUE`, calcula a prévia
@@ -1040,8 +1055,11 @@ def simulate_tax_updates(
     matched_rule_keys = set()
     changes: List[Dict[str, Any]] = []
     sql_statements: List[str] = []
+    protected_cfop_items: List[Dict[str, str]] = []
     matched_products_count = 0
     unchanged_products_count = 0
+    trans_060_to_000_count = 0
+    trans_other_to_060_count = 0
 
     for prod in products:
         p_k1 = normalize_match_value(match_field, prod.get(MATCH_FIELD_BY_KEY[match_field]["view_col"], ""))
@@ -1068,8 +1086,23 @@ def simulate_tax_updates(
         if not str(id_est).isdigit():
             continue
 
+        cur_cfop = _norm_cfop4(prod.get("CFOP", ""))
+        cur_cfop_nf = _norm_cfop4(prod.get("CFOP_NF", ""))
+        cur_cst_norm = _norm_code3(prod.get("CST", ""))
+        cur_csosn_norm = _norm_code3(prod.get("CSOSN", ""))
+        cur_csosn_cfe_norm = _norm_code3(prod.get("CSOSN_CFE", ""))
+
+        protected_cfop_hit = ""
+        if cur_cfop in PROTECTED_CFOPS:
+            protected_cfop_hit = cur_cfop
+        elif cur_cfop_nf in PROTECTED_CFOPS:
+            protected_cfop_hit = cur_cfop_nf
+
         by_table_sets: Dict[str, List[Tuple[str, Any, str]]] = {}
         field_diffs: List[Dict[str, str]] = []
+        blocked_tax_changes: List[str] = []
+        new_cst_from_rule: Optional[str] = None
+        explicitly_changed_keys = set()
 
         for t_key, (sql_v, disp_v) in rule.items():
             spec = TARGET_FIELD_BY_KEY[t_key]
@@ -1079,6 +1112,12 @@ def simulate_tax_updates(
             else:
                 cur_raw = str(prod.get(spec["view_col"]) or "").strip()
                 cur_disp = cur_raw
+
+            # Proteção CFOP 5101 / 5401: nunca alterar CST nem CSOSN
+            if protected_cfop_hit and t_key in _CST_CSOSN_PROTECTED_KEYS:
+                if cur_raw.upper() != str(sql_v).upper():
+                    blocked_tax_changes.append(f"{spec['column']}: {cur_disp or '(vazio)'} → {disp_v}")
+                continue
 
             if only_fill_empty and cur_raw and cur_raw.lower() != "<null>":
                 continue
@@ -1095,6 +1134,10 @@ def simulate_tax_updates(
                 if cur_raw.upper() == str(sql_v).upper():
                     continue
 
+            if t_key in ("CST", "CST_SOMENTE"):
+                new_cst_from_rule = str(sql_v)
+
+            explicitly_changed_keys.add(t_key)
             by_table_sets.setdefault(spec["table"], []).append((spec["column"], sql_v, spec["kind"]))
             field_diffs.append(
                 {
@@ -1105,6 +1148,68 @@ def simulate_tax_updates(
                     "new": disp_v,
                 }
             )
+
+        if protected_cfop_hit and blocked_tax_changes:
+            protected_cfop_items.append(
+                {
+                    "id_estoque": str(id_est),
+                    "produto": str(prod.get("PROD_SERV") or "").strip(),
+                    "ncm": str(prod.get("COD_NCM") or "").strip(),
+                    "cfop_atual": cur_cfop or "(vazio)",
+                    "cfop_nf_atual": cur_cfop_nf or "(vazio)",
+                    "cst_atual": cur_cst_norm or "(vazio)",
+                    "csosn_atual": cur_csosn_norm or "(vazio)",
+                    "alteracao_bloqueada": "  •  ".join(blocked_tax_changes),
+                    "motivo": f"CFOP {protected_cfop_hit} protegido — CST/CSOSN mantidos para conferência do cliente",
+                }
+            )
+
+        # Regra inteligente de transição de CST (apenas para itens NÃO protegidos por 5101/5401):
+        #   - 060 -> 000: CSOSN / CSOSN_CFE de 500 -> 102 e CFOP -> 5102 (e CFOP_NF -> 5102 se preenchido)
+        #   - qualquer outro -> 060: CSOSN / CSOSN_CFE -> 500 e CFOP -> 5405 (e CFOP_NF -> 5405 se preenchido)
+        if not protected_cfop_hit and new_cst_from_rule:
+            auto_updates: List[Tuple[str, str, str]] = []  # (target_key, new_val, cur_disp)
+            is_060_to_000 = (cur_cst_norm == "060" and new_cst_from_rule == "000")
+            is_other_to_060 = (cur_cst_norm != "060" and new_cst_from_rule == "060")
+
+            if is_060_to_000:
+                if "CSOSN" not in rule and cur_csosn_norm == "500":
+                    auto_updates.append(("CSOSN", "102", cur_csosn_norm))
+                if "CSOSN_CFE" not in rule and cur_csosn_cfe_norm == "500":
+                    auto_updates.append(("CSOSN_CFE", "102", cur_csosn_cfe_norm))
+                if "CFOP" not in rule and cur_cfop != "5102":
+                    auto_updates.append(("CFOP", "5102", cur_cfop))
+                if "CFOP_NF" not in rule and cur_cfop_nf and cur_cfop_nf != "5102":
+                    auto_updates.append(("CFOP_NF", "5102", cur_cfop_nf))
+                if auto_updates:
+                    trans_060_to_000_count += 1
+            elif is_other_to_060:
+                if "CSOSN" not in rule and cur_csosn_norm != "500":
+                    auto_updates.append(("CSOSN", "500", cur_csosn_norm))
+                if "CSOSN_CFE" not in rule and cur_csosn_cfe_norm != "500":
+                    auto_updates.append(("CSOSN_CFE", "500", cur_csosn_cfe_norm))
+                if "CFOP" not in rule and cur_cfop != "5405":
+                    auto_updates.append(("CFOP", "5405", cur_cfop))
+                if "CFOP_NF" not in rule and cur_cfop_nf and cur_cfop_nf != "5405":
+                    auto_updates.append(("CFOP_NF", "5405", cur_cfop_nf))
+                if auto_updates:
+                    trans_other_to_060_count += 1
+
+            if auto_adjust_csosn_cfop and auto_updates:
+                for a_key, a_val, a_cur in auto_updates:
+                    if a_key in explicitly_changed_keys:
+                        continue
+                    a_spec = TARGET_FIELD_BY_KEY[a_key]
+                    by_table_sets.setdefault(a_spec["table"], []).append((a_spec["column"], a_val, a_spec["kind"]))
+                    field_diffs.append(
+                        {
+                            "field": a_key,
+                            "table": a_spec["table"],
+                            "column": f"{a_spec['column']} (auto)",
+                            "old": a_cur or "(vazio)",
+                            "new": a_val,
+                        }
+                    )
 
         if not field_diffs:
             unchanged_products_count += 1
@@ -1162,12 +1267,26 @@ def simulate_tax_updates(
             }
         )
 
+    if protected_cfop_items:
+        _add_warn(
+            f"{len(protected_cfop_items)} produto(s) com CFOP 5101/5401 tiveram CST/CSOSN protegidos "
+            f"(não alterados). Gere o 'Relatório CFOP 5101/5401' para conferência do cliente."
+        )
+
     unmatched_rules = len(rules_by_key) - len(matched_rule_keys)
+    trans_total = trans_060_to_000_count + trans_other_to_060_count
 
     return {
         "changes": changes,
         "sqlStatements": sql_statements,
         "warnings": warnings,
+        "protectedCfopItems": protected_cfop_items,
+        "transitionSuggestions": {
+            "countTotal": trans_total,
+            "count060To000": trans_060_to_000_count,
+            "countOtherTo060": trans_other_to_060_count,
+            "autoAdjustApplied": bool(auto_adjust_csosn_cfop),
+        },
         "summary": {
             "totalProductsInDb": len(products),
             "totalRulesInSheet": len(rules_by_key),
@@ -1177,6 +1296,8 @@ def simulate_tax_updates(
             "unmatchedRulesCount": unmatched_rules,
             "sqlStatementsCount": len(sql_statements),
             "conflictsCount": conflicts_count,
+            "protectedCfopCount": len(protected_cfop_items),
+            "transitionSuggestionsCount": trans_total,
         },
     }
 
