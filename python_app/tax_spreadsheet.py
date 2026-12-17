@@ -200,7 +200,7 @@ TARGET_TAX_FIELDS: List[Dict[str, Any]] = [
     },
     {
         "key": "ID_CLASS_TRIB_NFE",
-        "label": "cClassTrib NF-e (TB_EST_TRIBUTOS.ID_CLASS_TRIB)",
+        "label": "cClassTrib NF-e + NFC-e (TB_EST_TRIBUTOS e TB_EST_TRIBUTOS_NFCE)",
         "table": "TB_EST_TRIBUTOS",
         "column": "ID_CLASS_TRIB",
         "view_col": "ID_CLASS_TRIB_NFE",
@@ -208,11 +208,27 @@ TARGET_TAX_FIELDS: List[Dict[str, Any]] = [
         "kind": "class_trib_code",
         "pad": 6,
         "allow_zero": False,
-        "aliases": ["cclasstrib nfe", "class trib nfe", "cclass trib nfe", "classtrib nfe", "cod class trib nfe"],
+        "also_targets": ["ID_CLASS_TRIB_NFCE"],
+        "aliases": [
+            "cclasstrib", "class trib", "cclass trib", "classtrib", "cod class trib",
+            "cclasstrib nfe", "class trib nfe", "cclass trib nfe", "classtrib nfe", "cod class trib nfe",
+        ],
+    },
+    {
+        "key": "ID_CLASS_TRIB_NFE_SOMENTE",
+        "label": "cClassTrib NF-e somente (TB_EST_TRIBUTOS.ID_CLASS_TRIB)",
+        "table": "TB_EST_TRIBUTOS",
+        "column": "ID_CLASS_TRIB",
+        "view_col": "ID_CLASS_TRIB_NFE",
+        "pk_col": "ID_ESTOQUE",
+        "kind": "class_trib_code",
+        "pad": 6,
+        "allow_zero": False,
+        "aliases": [],
     },
     {
         "key": "ID_CLASS_TRIB_NFCE",
-        "label": "cClassTrib NFC-e (TB_EST_TRIBUTOS_NFCE.ID_CLASS_TRIB)",
+        "label": "cClassTrib NFC-e somente (TB_EST_TRIBUTOS_NFCE.ID_CLASS_TRIB)",
         "table": "TB_EST_TRIBUTOS_NFCE",
         "column": "ID_CLASS_TRIB",
         "view_col": "ID_CLASS_TRIB_NFCE",
@@ -662,10 +678,10 @@ def suggest_column_mappings(headers: List[str]) -> Dict[str, Any]:
     target_mappings: Dict[str, str] = {}
     used_targets = set()
 
-    # Ordem de prioridade: campos mais específicos primeiro (ex.: cClassTrib NFe/NFCe antes de CST genérico)
+    # Ordem de prioridade: campos mais específicos primeiro (ex.: cClassTrib NFCe antes de cClassTrib genérico/NFe)
     ordered_targets = [
-        "ID_CLASS_TRIB_NFE",
         "ID_CLASS_TRIB_NFCE",
+        "ID_CLASS_TRIB_NFE",
         "CST_PIS",
         "CST_COFINS",
         "CST_IPI",
@@ -1019,20 +1035,26 @@ def simulate_tax_updates(
         else:
             rule_key = (k1,)
 
-        explicit_target_keys = set(active_mappings.values())
         parsed_vals: Dict[str, Tuple[Any, str]] = {}
+        raw_by_tkey: Dict[str, Any] = {}
         for s_col, t_key in active_mappings.items():
-            sql_v, disp_v, err = format_target_value(t_key, srow.get(s_col, ""), class_trib_by_code)
+            raw_cell = srow.get(s_col, "")
+            sql_v, disp_v, err = format_target_value(t_key, raw_cell, class_trib_by_code)
             if err:
                 _add_warn(err)
                 continue
             if sql_v is not None:
                 parsed_vals[t_key] = (sql_v, disp_v)
-                for extra_key in TARGET_FIELD_BY_KEY[t_key].get("also_targets") or []:
-                    if extra_key in TARGET_FIELD_BY_KEY and extra_key not in explicit_target_keys:
-                        ex_sql_v, ex_disp_v, ex_err = format_target_value(extra_key, srow.get(s_col, ""), class_trib_by_code)
-                        if not ex_err and ex_sql_v is not None:
-                            parsed_vals[extra_key] = (ex_sql_v, ex_disp_v)
+                raw_by_tkey[t_key] = raw_cell
+
+        # Espelhamento automático (ex.: CST -> CST_CFE e cClassTrib NF-e -> cClassTrib NFC-e)
+        # Se a coluna secundária não foi preenchida nesta linha, herda automaticamente o mesmo valor
+        for t_key in list(parsed_vals.keys()):
+            for extra_key in TARGET_FIELD_BY_KEY[t_key].get("also_targets") or []:
+                if extra_key in TARGET_FIELD_BY_KEY and extra_key not in parsed_vals:
+                    ex_sql_v, ex_disp_v, ex_err = format_target_value(extra_key, raw_by_tkey[t_key], class_trib_by_code)
+                    if not ex_err and ex_sql_v is not None:
+                        parsed_vals[extra_key] = (ex_sql_v, ex_disp_v)
 
         if not parsed_vals:
             continue
@@ -1139,11 +1161,12 @@ def simulate_tax_updates(
 
             explicitly_changed_keys.add(t_key)
             by_table_sets.setdefault(spec["table"], []).append((spec["column"], sql_v, spec["kind"]))
+            disp_col = spec["view_col"] if spec["column"] == "ID_CLASS_TRIB" else spec["column"]
             field_diffs.append(
                 {
                     "field": t_key,
                     "table": spec["table"],
-                    "column": spec["column"],
+                    "column": disp_col,
                     "old": cur_disp or "(vazio)",
                     "new": disp_v,
                 }

@@ -671,6 +671,21 @@ class TestConfereFiscalPythonApp(unittest.TestCase):
         self.assertEqual(sim_dual["summary"]["conflictsCount"], 0)
         self.assertEqual(sim_dual["summary"]["matchedProductsCount"], 2)
 
+        # 5b) Planilha com coluna única 'cClassTrib' deve preencher automaticamente NF-e e NFC-e
+        sug_single_ct = suggest_column_mappings(["NCM", "CST", "cClassTrib"])
+        self.assertEqual(sug_single_ct["targetMappings"].get("cClassTrib"), "ID_CLASS_TRIB_NFE")
+        sim_single_ct = simulate_tax_updates(
+            products,
+            [{"NCM": "22011000", "CST": "60", "cClassTrib": "000001"}],
+            match_field="COD_NCM",
+            match_column="NCM",
+            target_mappings={"cClassTrib": "ID_CLASS_TRIB_NFE"},
+            class_trib_by_code=class_trib_map,
+        )
+        sql_single_ct = "\n".join(sim_single_ct["sqlStatements"])
+        self.assertIn("UPDATE OR INSERT INTO TB_EST_TRIBUTOS (ID_ESTOQUE, ID_CLASS_TRIB) VALUES (10, 1)", sql_single_ct)
+        self.assertIn("UPDATE OR INSERT INTO TB_EST_TRIBUTOS_NFCE (ID_ESTOQUE, ID_CLASS_TRIB) VALUES (10, 1)", sql_single_ct)
+
         # 6) Valida inicialização da aba "Tributação (Planilha)" na interface Desktop
         root = tk.Tk()
         root.withdraw()
